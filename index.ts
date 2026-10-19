@@ -32,6 +32,15 @@ import {
 	notifyInflight,
 	setInflight,
 } from "./history.ts";
+import {
+	type DebugEntry,
+	type DebugMode,
+	debugMode,
+	debugSummary,
+	measureBody,
+	type SentBody,
+	writeDebugRecord,
+} from "./debug.ts";
 import { createPanel, type PanelExit, type PanelItem } from "./panel.ts";
 import { runSideQuestion, shouldRemember, type SideResult } from "./request.ts";
 import { notePendingHeaders, recordSnapshot } from "./snapshot.ts";
@@ -68,8 +77,9 @@ export default function btw(pi: ExtensionAPI) {
 				payload: event.payload,
 			});
 		} catch {
-			// A body that will not clone is a body this extension cannot reuse.
-			// The rebuild path covers it; the main request must not be disturbed.
+			// `recordSnapshot` already drops a body that will not clone. Whatever
+			// else goes wrong here, the main request must not be disturbed; the
+			// rebuild path covers the side question.
 		}
 		// Observe only. Returning a payload here would rewrite the main request.
 		return undefined;
@@ -132,6 +142,9 @@ function start(pi: ExtensionAPI, ctx: ExtensionCommandContext, sessionId: string
 	// The exchanges as of now. A later `x` clears the stored list without
 	// changing what this request already committed to sending.
 	const history = getHistory(sessionId);
+	const debug = debugMode();
+	const startedAt = Date.now();
+	let sent: SentBody | undefined;
 
 	const request: Inflight = {
 		sessionId,
@@ -156,6 +169,13 @@ function start(pi: ExtensionAPI, ctx: ExtensionCommandContext, sessionId: string
 					request.text = text;
 					notifyInflight(request);
 				},
+				...(debug === "off"
+					? {}
+					: {
+							onBody: (body: unknown, prefix: unknown) => {
+								sent = measureBody(body, prefix, debug === "body");
+							},
+						}),
 			});
 		} catch (error) {
 			result = {
@@ -180,7 +200,7 @@ function start(pi: ExtensionAPI, ctx: ExtensionCommandContext, sessionId: string
 		}
 		clearInflight(request);
 		notifyInflight(request);
-		reportUsage(ctx, result);
+		reportDebug(ctx, debug, { startedAt, finishedAt: Date.now(), sessionId, question, result, sent });
 		return result;
 	})();
 
@@ -189,19 +209,25 @@ function start(pi: ExtensionAPI, ctx: ExtensionCommandContext, sessionId: string
 }
 
 /**
- * Cache accounting, off unless `PI_BTW_DEBUG` is set.
+ * Debug evidence, off unless `PI_BTW_DEBUG` is set.
  *
  * The numbers are how you tell whether the shared prefix actually hit: a second
- * side question should read most of the context from cache and write almost
- * nothing. A `cacheRead` of zero next to a `cacheWrite` the size of the whole
- * conversation means the prefix diverged from the main request's.
+ * side question on the snapshot path should read most of the context from
+ * cache and write almost nothing. There the prefix is the main request's own
+ * bytes, so a read of zero points at an expired entry or a different route,
+ * and `snapshotAgeMs` in the log tells the two apart. On the rebuild path the
+ * prefix is re-derived and may simply differ.
+ *
+ * The `notify` line is gone in seconds; the log line written first is not.
  */
-function reportUsage(ctx: ExtensionCommandContext, result: SideResult): void {
-	if (!process.env.PI_BTW_DEBUG || !result.usage) return;
+function reportDebug(ctx: ExtensionCommandContext, mode: DebugMode, entry: DebugEntry): void {
+	if (mode === "off") return;
+	const notice = writeDebugRecord(mode, entry);
 	try {
-		ctx.ui.notify(`/btw cacheRead=${result.usage.cacheRead} cacheWrite=${result.usage.cacheWrite}`, "info");
+		ctx.ui.notify(debugSummary(entry.result), "info");
+		if (notice) ctx.ui.notify(notice.text, notice.type);
 	} catch {
-		// The session this answer belongs to is gone. Nothing to report it to.
+		// The session this answer belongs to is gone. The log line already has it.
 	}
 }
 

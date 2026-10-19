@@ -26,7 +26,7 @@
 	"pi": {
 		"extensions": ["./index.ts"]
 	},
-	"files": ["index.ts", "history.ts", "panel.ts", "prompt.ts", "request.ts", "snapshot.ts", "README.zh-CN.md"],
+	"files": ["index.ts", "debug.ts", "history.ts", "panel.ts", "prompt.ts", "request.ts", "snapshot.ts", "README.zh-CN.md"],
 	"keywords": ["pi-package", "pi", "pi-coding-agent", "side-question", "btw", "tui"],
 	"peerDependencies": {
 		"@earendil-works/pi-agent-core": "*",

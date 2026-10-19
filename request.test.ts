@@ -127,10 +127,12 @@ describe("extractResult", () => {
 		expect(result.fallbackNotice).toContain("claude-haiku-4-5-20251001");
 	});
 
-	test("usage is kept for verification", () => {
-		const usage: Usage = { ...NO_USAGE, cacheRead: 12000, cacheWrite: 30 };
+	/** Without `input`, a provider that never reports a cache write shows no sign of a miss. */
+	test("usage is kept for verification, including the uncached input", () => {
+		const usage: Usage = { ...NO_USAGE, input: 40, output: 7, cacheRead: 12000, cacheWrite: 30 };
 		const result = extractResult(answer({ content: [text("hi")], usage }));
-		expect(result.usage).toEqual({ cacheRead: 12000, cacheWrite: 30 });
+		expect(result.usage).toEqual({ input: 40, output: 7, cacheRead: 12000, cacheWrite: 30 });
+		expect(result.stopReason).toBe("stop");
 	});
 });
 
@@ -194,8 +196,8 @@ describe("extendCapturedBody", () => {
 			system: [{ text: "p" }],
 			messages: [{ role: "user", content: [{ text: "hi" }, cachePoint] }],
 		};
-		const after = extend("bedrock-converse-stream", body) as { messages: unknown[] };
-		expect(after.messages).toEqual([
+		const after = extend("bedrock-converse-stream", body) as { body: { messages: unknown[] } };
+		expect(after.body.messages).toEqual([
 			{ role: "user", content: [{ text: "hi" }, cachePoint, { text: wrapQuestion("q") }] },
 		]);
 		expect(body.messages[0]!.content).toHaveLength(2);
@@ -203,17 +205,17 @@ describe("extendCapturedBody", () => {
 
 	test("a body is read the way its own API writes it, whatever its field names", () => {
 		const converse = { modelId: "anthropic.claude", system: [{ text: "p" }], messages: [] };
-		expect(extend("anthropic-messages", converse)).toBeUndefined();
-		expect(extend("openai-completions", { model: "m", input: [] })).toBeUndefined();
+		expect(extend("anthropic-messages", converse)).toEqual({ miss: "body-shape" });
+		expect(extend("openai-completions", { model: "m", input: [] })).toEqual({ miss: "body-shape" });
 	});
 
 	test("an API this extension does not know is rebuilt", () => {
-		expect(extend("custom-extension-api", { model: "m", messages: [] })).toBeUndefined();
+		expect(extend("custom-extension-api", { model: "m", messages: [] })).toEqual({ miss: "api-unsupported" });
 	});
 
 	test("a Messages body ending on a flushed system message is rebuilt", () => {
 		const body = { model: "m", system: "p", messages: [{ role: "user", content: "hi" }, { role: "system", content: "update" }] };
-		expect(extend("anthropic-messages", body)).toBeUndefined();
+		expect(extend("anthropic-messages", body)).toEqual({ miss: "ends-with-system" });
 	});
 
 	test("the captured body is copied, not appended to in place", () => {

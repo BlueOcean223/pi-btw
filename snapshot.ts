@@ -29,9 +29,19 @@ export interface Snapshot {
 	 * through that wrapper, so these are the only copy it can get.
 	 */
 	headers?: ProviderHeaders;
+	/** When the body was kept. A cache entry expires on the provider's clock, not on ours. */
+	capturedAt: number;
 }
 
 let current: Snapshot | undefined;
+
+/**
+ * The last main request whose body could not be kept, until one is kept again.
+ *
+ * The snapshot before it stays in place, so a side question can still go out
+ * on an older prefix. Debug logging is the only reader.
+ */
+let captureFailure: { sessionId: string; message: string } | undefined;
 
 /**
  * Headers seen since the last captured body.
@@ -136,23 +146,47 @@ function withoutLiveObjects(payload: unknown): unknown {
  * Keep a body as the snapshot for its session.
  *
  * The copy is taken here, and taken after the guards, so the identity test
- * still sees the object the hook was handed. A body that will not clone throws
- * out to the caller, which drops it rather than let the main request fail.
+ * still sees the object the hook was handed. A body that will not clone is
+ * noted as a failed capture and dropped; the previous snapshot stays, and the
+ * main request is not disturbed.
  */
-export function recordSnapshot(snapshot: Snapshot): void {
+export function recordSnapshot(snapshot: Omit<Snapshot, "capturedAt">): void {
 	const headers = pendingHeaders;
 	pendingHeaders = undefined;
 	if (isOwnPayload(snapshot.payload)) return;
 	if (isCacheWarmProbe(snapshot.payload)) return;
+	let payload: unknown;
+	try {
+		payload = structuredClone(withoutLiveObjects(snapshot.payload));
+	} catch (error) {
+		captureFailure = {
+			sessionId: snapshot.sessionId,
+			message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+		};
+		return;
+	}
+	captureFailure = undefined;
 	current = {
 		...snapshot,
-		payload: structuredClone(withoutLiveObjects(snapshot.payload)),
+		payload,
 		...(headers ? { headers: { ...headers } } : {}),
+		capturedAt: Date.now(),
 	};
 }
 
+/** Why no snapshot can be reused for a side question. */
+export type SnapshotMiss = "no-snapshot" | "capture-failed" | "other-session" | "model-changed";
+
+export type SnapshotLookup = (
+	| { snapshot: Snapshot; miss?: undefined }
+	| { snapshot?: undefined; miss: SnapshotMiss }
+) & {
+	/** The last main request in this session could not be kept. Any snapshot found predates it. */
+	captureError?: string;
+};
+
 /**
- * The snapshot for this session and model, or undefined when there is none to
+ * The snapshot for this session and model, or the reason there is none to
  * reuse.
  *
  * The model has to match. Claude Code keeps the snapshot bytes and swaps in the
@@ -162,17 +196,20 @@ export function recordSnapshot(snapshot: Snapshot): void {
  * costs one uncached side question after a model switch, and the next main
  * request replaces the snapshot.
  */
-export function getSnapshot(sessionId: string, model: Model<any>): Snapshot | undefined {
-	if (!current) return undefined;
-	if (current.sessionId !== sessionId) return undefined;
+export function getSnapshot(sessionId: string, model: Model<any>): SnapshotLookup {
+	const captureError = captureFailure?.sessionId === sessionId ? captureFailure.message : undefined;
+	const failure = captureError === undefined ? {} : { captureError };
+	if (!current) return { miss: captureError === undefined ? "no-snapshot" : "capture-failed", ...failure };
+	if (current.sessionId !== sessionId) return { miss: "other-session", ...failure };
 	if (current.provider !== model.provider || current.modelId !== model.id || current.api !== model.api) {
-		return undefined;
+		return { miss: "model-changed", ...failure };
 	}
-	return current;
+	return { snapshot: current, ...failure };
 }
 
 /** Test seam. Not called by the extension. */
 export function resetSnapshot(): void {
 	current = undefined;
 	pendingHeaders = undefined;
+	captureFailure = undefined;
 }

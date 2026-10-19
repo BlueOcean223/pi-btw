@@ -65,7 +65,38 @@ pi --extension ./index.ts
 - **官方 Codex 的旁问走 SSE。** 主循环的 WebSocket 连接留给主循环，旁问不会清掉它的增量续写。前缀和 `prompt_cache_key` 不变，缓存照常按前缀命中。
 - **不是每次主请求都能当前缀复用。** 在接受中途 system 消息的那几个 Claude 模型上，body 若以一条提示词分段更新结尾，
   就不复用它，这次旁问改走重建，缓存要等主循环下次发请求才重新命中。
-- **`PI_BTW_DEBUG=1`** 会在每次回答之后打一行 `cacheRead`/`cacheWrite`。命中的第二次旁问应该大部分从缓存读、几乎不写；读是 0 时，需要检查前缀、缓存有效期和请求路由。OpenAI 的 `cacheWrite` 通常为 0，不能用它判断是否未命中。
+
+## 排查
+
+设了 `PI_BTW_DEBUG` 之后，每次旁问会留下两样东西：一条 `notify`，以及追加到 pi agent 目录下 `btw/debug.jsonl` 的一行 JSON（默认是 `~/.pi/agent/btw/debug.jsonl`，设了 `PI_CODING_AGENT_DIR` 就在它下面）。这个文件在 pi 退出后还在；它不在会话目录里，pi 不会把它当成会话列出来。问答本身仍然只在内存里，也没有任何代码读回这个日志。日志行里有问题原文：开着调试时，旁问会落到这个文件里，但仍然不进会话文件。
+
+| `PI_BTW_DEBUG` | 写什么 |
+| --- | --- |
+| 未设、空、`0`、`false`、`off` | 什么都不写 |
+| `body` | 日志行，外加完整请求体，每次一个文件，放在 `btw/bodies/` |
+| 其他任何值，比如 `1` | 只写日志行 |
+
+`notify` 长这样：`/btw snapshot cacheRead=101233 cacheWrite=0 input=38`；没用上快照时是 `/btw rebuild(model-changed) …`。进程里第一次写日志时还会提示日志在哪。
+
+| 字段 | |
+| --- | --- |
+| `ts`、`pid`、`session` | 旁问开始的时间、哪个 pi 进程、哪个会话 |
+| `provider`、`model`、`api` | 发给了哪个模型 |
+| `path` | `snapshot`：主请求的 body 后面追加问题。`rebuild`：从会话 transcript 重建 |
+| `reason` | 为什么重建：`no-snapshot`、`capture-failed`、`other-session`、`model-changed`、`api-unsupported`、`body-shape`、`ends-with-system` |
+| `snapshotAgeMs` | 旁问发出时，主请求快照的年龄 |
+| `captureError` | 主循环最近一次的 body 没能复制下来；如果用了快照，它比那次请求旧 |
+| `prefixBytes`、`bodyBytes` | 抓到的主请求 body 的 JSON 大小（只在快照路径有），以及实际发出的 body 大小 |
+| `historyTurns` | 问题前面重放了几条旧问答 |
+| `transport` | 设了传输方式时才有：Codex 是 `sse`，否则是配置里的值 |
+| `durationMs`、`outcome`、`detail`、`stopReason`、`fallbackNotice` | 怎么结束的。`outcome` 是 `answered`、`aborted` 或 `synthetic`；`synthetic` 时 `detail` 是扩展自己给出的文字，比如 API 错误 |
+| `usage` | `input`（未命中缓存的部分）、`output`、`cacheRead`、`cacheWrite` |
+| `bodyFile`、`bodyError` | 只在 `body` 档有 |
+| `question` | 问题原文。回答不记 |
+
+快照路径上，前缀就是主请求自己的字节，所以 `cacheRead` 接近 0 说明缓存已经过期，或者网关把请求路由到了别处，而不是前缀变了。拿 `snapshotAgeMs` 和服务端的缓存有效期比一下（Anthropic 默认 5 分钟）。重建路径的前缀是重新推出来的，可能和主请求不一样。OpenAI 的 `cacheWrite` 通常是 0，要看 `input` 和 `cacheRead` 的比例。
+
+`body` 档每次旁问都会把整段主上下文写到磁盘，包括 agent 读过的文件和工具输出，而且没有东西会删掉它们。日志和请求体文件创建时只有属主可读。请求头一律不写。
 
 ## 这一版明确不做
 

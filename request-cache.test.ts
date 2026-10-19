@@ -4,7 +4,14 @@ import type { Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai"
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { wrapQuestion } from "./prompt.ts";
-import { appendResponsesSideTurns, isResponsesBody, runSideQuestion, type ResponsesBody } from "./request.ts";
+import {
+	appendResponsesSideTurns,
+	isResponsesBody,
+	type ResponsesBody,
+	runSideQuestion,
+	type SideRequestOptions,
+	type SideResult,
+} from "./request.ts";
 import { recordSnapshot, resetSnapshot } from "./snapshot.ts";
 
 const sessionId = "btw-cache-regression";
@@ -35,6 +42,7 @@ interface CapturedRequest {
 function harness() {
 	const requests: CapturedRequest[] = [];
 	let transcriptReads = 0;
+	let lastResult: SideResult | undefined;
 	const captureStream = (model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
 		streamSimple(model, context, {
 			...options,
@@ -63,15 +71,19 @@ function harness() {
 	return {
 		requests,
 		transcriptReads: () => transcriptReads,
+		result: () => lastResult!,
 		async main() {
 			await captureStream(model, context, { sessionId, reasoning: "high", maxTokens: 2048 }).result();
 			const request = requests.at(-1)!;
 			recordSnapshot({ sessionId, provider: model.provider, modelId: model.id, api: model.api, payload: request.body });
 			return request;
 		},
-		async side(history: { question: string; response: string; createdAt: number }[] = []) {
+		async side(
+			history: { question: string; response: string; createdAt: number }[] = [],
+			extra: Pick<SideRequestOptions, "onBody"> = {},
+		) {
 			const before = requests.length;
-			await runSideQuestion({
+			lastResult = await runSideQuestion({
 				ctx,
 				pi: {} as ExtensionAPI,
 				sessionId,
@@ -79,6 +91,7 @@ function harness() {
 				history,
 				signal: new AbortController().signal,
 				onText() {},
+				...extra,
 			});
 			expect(requests).toHaveLength(before + 1);
 			return requests.at(-1)!;
@@ -174,5 +187,63 @@ describe("Responses request cache reuse", () => {
 		]);
 		expect(main.body).toEqual(original);
 		expect(h.transcriptReads()).toBe(0);
+	});
+});
+
+/**
+ * What the debug log is told about each request. Every request here stops at
+ * the HTTP boundary, so these also show the trace surviving a failed send.
+ */
+describe("request trace", () => {
+	test("the snapshot path reports itself, the snapshot's age, and the body as it went out", async () => {
+		const h = harness();
+		const main = await h.main();
+		const seen: { sent: unknown; prefix: unknown }[] = [];
+		const side = await h.side([{ question: "Earlier question", response: "Earlier answer", createdAt: 0 }], {
+			onBody: (sent, prefix) => seen.push({ sent, prefix }),
+		});
+		const trace = h.result().trace!;
+		expect(trace).toMatchObject({
+			provider: model.provider,
+			modelId: model.id,
+			api: model.api,
+			path: "snapshot",
+			historyTurns: 1,
+		});
+		expect(trace.reason).toBeUndefined();
+		expect(trace.snapshotAgeMs).toBeGreaterThanOrEqual(0);
+		expect(seen).toHaveLength(1);
+		expect(JSON.parse(JSON.stringify(seen[0]!.sent))).toEqual(side.body);
+		expect(seen[0]!.prefix).toEqual(main.body);
+	});
+
+	test("the rebuild path names its reason and hands over the body the adapter built", async () => {
+		const h = harness();
+		const seen: { sent: unknown; prefix: unknown }[] = [];
+		const side = await h.side([], { onBody: (sent, prefix) => seen.push({ sent, prefix }) });
+		const trace = h.result().trace!;
+		expect(trace).toMatchObject({ path: "rebuild", reason: "no-snapshot", historyTurns: 0 });
+		expect(trace.snapshotAgeMs).toBeUndefined();
+		expect(seen).toHaveLength(1);
+		expect(JSON.parse(JSON.stringify(seen[0]!.sent))).toEqual(side.body);
+		expect(seen[0]!.prefix).toBeUndefined();
+	});
+
+	test("a snapshot taken under another model is reported as a model change", async () => {
+		const h = harness();
+		recordSnapshot({ sessionId, provider: model.provider, modelId: "another-model", api: model.api, payload: { model: "x", input: [] } });
+		await h.side();
+		expect(h.result().trace).toMatchObject({ path: "rebuild", reason: "model-changed" });
+	});
+
+	test("an observer that throws does not stop the request", async () => {
+		const h = harness();
+		await h.main();
+		await h.side([], {
+			onBody: () => {
+				throw new Error("observer broke");
+			},
+		});
+		expect(h.result().trace?.path).toBe("snapshot");
 	});
 });

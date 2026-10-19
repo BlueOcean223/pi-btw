@@ -66,7 +66,38 @@ pi --extension ./index.ts
 - **Not every request makes a reusable prefix.** On the Claude models that accept mid-conversation
   system messages, a body ending on a prompt-section update is left alone and the question is rebuilt
   instead, which misses the cache until the main loop sends again.
-- **`PI_BTW_DEBUG=1`** prints `cacheRead`/`cacheWrite` after each answer. A warm second question reads most of the context and writes almost nothing; when reads are zero, check the prefix, cache lifetime and request routing. OpenAI usually reports zero `cacheWrite`, so that field cannot identify a cache miss.
+
+## Debugging
+
+With `PI_BTW_DEBUG` set, each side question leaves two things: a `notify` line, and one JSON line appended to `btw/debug.jsonl` in pi's agent directory (`~/.pi/agent/btw/debug.jsonl`, or under `PI_CODING_AGENT_DIR`). The file stays after pi exits, and it is outside the session directories, so pi does not list it as a session. The exchanges themselves are still kept in memory only, and nothing reads the log back. The line does include the question text: with debugging on, side questions reach disk in this file, never in the session file.
+
+| `PI_BTW_DEBUG` | Writes |
+| --- | --- |
+| unset, empty, `0`, `false`, `off` | nothing |
+| `body` | the line, plus the full request body as a file in `btw/bodies/` |
+| any other value, e.g. `1` | the line |
+
+The `notify` line reads `/btw snapshot cacheRead=101233 cacheWrite=0 input=38`, or `/btw rebuild(model-changed) …` when the snapshot was not used. The first write in a process also says where the log is.
+
+| Field | |
+| --- | --- |
+| `ts`, `pid`, `session` | when the side question started, which pi process, which session |
+| `provider`, `model`, `api` | the model it went to |
+| `path` | `snapshot`: the main request's body with the question appended. `rebuild`: rebuilt from the session transcript |
+| `reason` | why it was rebuilt: `no-snapshot`, `capture-failed`, `other-session`, `model-changed`, `api-unsupported`, `body-shape`, `ends-with-system` |
+| `snapshotAgeMs` | age of the main request's snapshot when the question went out |
+| `captureError` | the main loop's latest body could not be copied; a snapshot used is older than that request |
+| `prefixBytes`, `bodyBytes` | JSON size of the captured main body (snapshot path only), and of the body sent |
+| `historyTurns` | earlier exchanges replayed ahead of the question |
+| `transport` | the transport, when one was set: `sse` for Codex, or the configured one |
+| `durationMs`, `outcome`, `detail`, `stopReason`, `fallbackNotice` | how it ended. `outcome` is `answered`, `aborted` or `synthetic`; for `synthetic`, `detail` holds the extension's own text, such as an API error |
+| `usage` | `input` (uncached), `output`, `cacheRead`, `cacheWrite` |
+| `bodyFile`, `bodyError` | `body` mode only |
+| `question` | the question. The answer is not logged |
+
+On the snapshot path the prefix is the main request's own bytes, so a `cacheRead` near zero points at an expired cache entry or a gateway that routed elsewhere, not at a changed prefix. Compare `snapshotAgeMs` with the provider's cache lifetime (Anthropic's default is five minutes). On the rebuild path the prefix is re-derived and can differ from the main request's. OpenAI usually reports zero `cacheWrite`; compare `input` with `cacheRead` instead.
+
+`body` mode writes the whole main context — files the agent read, tool output — to disk for every side question, and nothing deletes those files. The log and the bodies are created readable by their owner only. Request headers are never written.
 
 ## Not in this version
 

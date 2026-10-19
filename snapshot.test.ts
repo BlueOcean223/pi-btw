@@ -64,13 +64,13 @@ describe("recordSnapshot", () => {
 	test("keeps the most recent main request", () => {
 		capture({ messages: ["first"], system: "p", max_tokens: 100 });
 		capture({ messages: ["second"], system: "p", max_tokens: 100 });
-		expect(getSnapshot("s1", model)?.payload).toMatchObject({ messages: ["second"] });
+		expect(getSnapshot("s1", model).snapshot?.payload).toMatchObject({ messages: ["second"] });
 	});
 
 	test("skips the cache warmer's probe and keeps the request before it", () => {
 		capture({ messages: ["real"], system: "p", max_tokens: 100 });
 		capture({ messages: ["real"], system: "p", max_tokens: 1 });
-		expect(getSnapshot("s1", model)?.payload).toMatchObject({ max_tokens: 100 });
+		expect(getSnapshot("s1", model).snapshot?.payload).toMatchObject({ max_tokens: 100 });
 	});
 
 	test("skips a body this extension produced", () => {
@@ -78,14 +78,14 @@ describe("recordSnapshot", () => {
 		const own = { messages: ["side question"], system: "p", max_tokens: 100 };
 		markOwnPayload(own);
 		capture(own);
-		expect(getSnapshot("s1", model)?.payload).toMatchObject({ messages: ["real"] });
+		expect(getSnapshot("s1", model).snapshot?.payload).toMatchObject({ messages: ["real"] });
 	});
 
 	test("stores a copy, so the provider mutating its body afterwards cannot reach it", () => {
 		const payload = { messages: ["first"], system: "p", max_tokens: 100 };
 		capture(payload);
 		payload.messages.push("added later");
-		expect((getSnapshot("s1", model)?.payload as { messages: string[] }).messages).toEqual(["first"]);
+		expect((getSnapshot("s1", model).snapshot?.payload as { messages: string[] }).messages).toEqual(["first"]);
 	});
 
 	/** Node clones a signal into `{}` and Bun refuses it; either way it is no signal the SDK can use. */
@@ -93,7 +93,7 @@ describe("recordSnapshot", () => {
 		const signal = new AbortController().signal;
 		const payload = { model: "gemini", contents: [], config: { systemInstruction: "p", abortSignal: signal } };
 		capture(payload);
-		expect(getSnapshot("s1", model)?.payload).toEqual({ model: "gemini", contents: [], config: { systemInstruction: "p" } });
+		expect(getSnapshot("s1", model).snapshot?.payload).toEqual({ model: "gemini", contents: [], config: { systemInstruction: "p" } });
 		expect(payload.config.abortSignal).toBe(signal);
 	});
 });
@@ -105,29 +105,67 @@ describe("captured headers", () => {
 		// A later `before_provider_headers` handler, editing in place.
 		headers["x-route"] = "blue";
 		capture({ messages: [], system: "p", max_tokens: 100 });
-		expect(getSnapshot("s1", model)?.headers).toEqual({ "x-opencode-session": "s1", "x-route": "blue" });
+		expect(getSnapshot("s1", model).snapshot?.headers).toEqual({ "x-opencode-session": "s1", "x-route": "blue" });
 	});
 
 	test("a body is not paired with headers from a request before it", () => {
 		notePendingHeaders({ "x-route": "warm" });
 		capture({ messages: [], system: "p", max_tokens: 1 });
 		capture({ messages: [], system: "p", max_tokens: 100 });
-		expect(getSnapshot("s1", model)?.headers).toBeUndefined();
+		expect(getSnapshot("s1", model).snapshot?.headers).toBeUndefined();
 	});
 });
 
 describe("getSnapshot", () => {
 	test("returns nothing before the first main request", () => {
-		expect(getSnapshot("s1", model)).toBeUndefined();
+		expect(getSnapshot("s1", model)).toEqual({ miss: "no-snapshot" });
 	});
 
 	test("does not hand another session's prefix over", () => {
 		capture({ messages: [], system: "p", max_tokens: 100 }, { sessionId: "s2" });
-		expect(getSnapshot("s1", model)).toBeUndefined();
+		expect(getSnapshot("s1", model)).toEqual({ miss: "other-session" });
 	});
 
 	test("does not reuse a prefix captured under a different model", () => {
 		capture({ messages: [], system: "p", max_tokens: 100 }, { modelId: "claude-opus-5" });
-		expect(getSnapshot("s1", model)).toBeUndefined();
+		expect(getSnapshot("s1", model)).toEqual({ miss: "model-changed" });
+	});
+
+	test("dates the snapshot it hands over", () => {
+		const before = Date.now();
+		capture({ messages: [], system: "p", max_tokens: 100 });
+		const capturedAt = getSnapshot("s1", model).snapshot?.capturedAt ?? 0;
+		expect(capturedAt).toBeGreaterThanOrEqual(before);
+		expect(capturedAt).toBeLessThanOrEqual(Date.now());
+	});
+});
+
+describe("a body that will not clone", () => {
+	const unclonable = () => ({ messages: [], system: "p", max_tokens: 100, onChunk() {} });
+
+	test("is dropped without throwing, and the miss names it", () => {
+		expect(() => capture(unclonable())).not.toThrow();
+		const lookup = getSnapshot("s1", model);
+		expect(lookup.miss).toBe("capture-failed");
+		expect(lookup.captureError).toContain("DataCloneError");
+	});
+
+	test("leaves the previous snapshot in place and says it is older than the main loop", () => {
+		capture({ messages: ["kept"], system: "p", max_tokens: 100 });
+		capture(unclonable());
+		const lookup = getSnapshot("s1", model);
+		expect(lookup.snapshot?.payload).toMatchObject({ messages: ["kept"] });
+		expect(lookup.captureError).toBeDefined();
+	});
+
+	test("is forgotten once a later body is kept", () => {
+		capture(unclonable());
+		capture({ messages: ["next"], system: "p", max_tokens: 100 });
+		expect(getSnapshot("s1", model).captureError).toBeUndefined();
+	});
+
+	test("is not reported against another session", () => {
+		capture(unclonable(), { sessionId: "s2" });
+		expect(getSnapshot("s1", model)).toEqual({ miss: "no-snapshot" });
 	});
 });

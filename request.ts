@@ -36,7 +36,7 @@ import {
 	replayAssistant,
 	wrapQuestion,
 } from "./prompt.ts";
-import { getSnapshot, markOwnPayload } from "./snapshot.ts";
+import { getSnapshot, markOwnPayload, type SnapshotMiss } from "./snapshot.ts";
 
 export interface SideResult {
 	/** The answer as it should be shown, including any appended notice. */
@@ -45,8 +45,35 @@ export interface SideResult {
 	synthetic: boolean;
 	aborted: boolean;
 	fallbackNotice?: string;
-	/** Kept for verification — a warm second question reads, a cold one writes. Not shown. */
-	usage?: { cacheRead: number; cacheWrite: number };
+	/**
+	 * Kept for verification — a warm second question reads, a cold one writes.
+	 * Not shown. `input` is the uncached part, and the only sign of a miss on
+	 * providers that never report a cache write.
+	 */
+	usage?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	stopReason?: string;
+	/** How the request was built. Unset when none was. */
+	trace?: SideTrace;
+}
+
+/** Why a side question was rebuilt from the transcript instead of sent on the snapshot. */
+export type RebuildReason = SnapshotMiss | BodyMiss;
+
+/** How one side question was built, for the debug log. */
+export interface SideTrace {
+	provider: string;
+	modelId: string;
+	api: string;
+	path: "snapshot" | "rebuild";
+	/** Unset on the snapshot path. */
+	reason?: RebuildReason;
+	/** Set whenever a snapshot existed for this session and model, used or not. */
+	snapshotAgeMs?: number;
+	/** The last main request could not be kept; the snapshot, if used, is older than it. */
+	captureError?: string;
+	/** Earlier exchanges replayed ahead of the question. */
+	historyTurns: number;
+	transport?: string;
 }
 
 /** Whether a result is worth replaying into the next side question. */
@@ -66,8 +93,14 @@ export function shouldRemember(result: SideResult): boolean {
  */
 export function extractResult(message: AssistantMessage): SideResult {
 	const usage = message.usage
-		? { cacheRead: message.usage.cacheRead, cacheWrite: message.usage.cacheWrite }
+		? {
+				input: message.usage.input,
+				output: message.usage.output,
+				cacheRead: message.usage.cacheRead,
+				cacheWrite: message.usage.cacheWrite,
+			}
 		: undefined;
+	const meta = { usage, stopReason: message.stopReason };
 	// The provider only sets `responseModel` when it answered with something
 	// other than what was asked for.
 	const fallbackNotice = message.responseModel
@@ -75,7 +108,7 @@ export function extractResult(message: AssistantMessage): SideResult {
 		: undefined;
 
 	if (message.stopReason === "aborted") {
-		return { response: "", synthetic: false, aborted: true, usage };
+		return { response: "", synthetic: false, aborted: true, ...meta };
 	}
 
 	const text = message.content
@@ -88,12 +121,12 @@ export function extractResult(message: AssistantMessage): SideResult {
 		// The notice is stored with the answer, so the replay rewrite finds it
 		// next time by the same test that produced it.
 		if (FABRICATED_TOOL_CALL.test(text)) {
-			return { response: `${text}\n\n${NO_TOOLS_NOTICE}`, synthetic: false, aborted: false, fallbackNotice, usage };
+			return { response: `${text}\n\n${NO_TOOLS_NOTICE}`, synthetic: false, aborted: false, fallbackNotice, ...meta };
 		}
 		if (message.stopReason === "length") {
-			return { response: `${text}\n\n${CUT_OFF_TAIL}`, synthetic: false, aborted: false, fallbackNotice, usage };
+			return { response: `${text}\n\n${CUT_OFF_TAIL}`, synthetic: false, aborted: false, fallbackNotice, ...meta };
 		}
-		return { response: text, synthetic: false, aborted: false, fallbackNotice, usage };
+		return { response: text, synthetic: false, aborted: false, fallbackNotice, ...meta };
 	}
 
 	const toolCall = message.content.find((block) => block.type === "toolCall");
@@ -102,7 +135,7 @@ export function extractResult(message: AssistantMessage): SideResult {
 			response: `(The model tried to call ${toolCall.name} instead of answering directly. Try rephrasing or ask in the main conversation.)`,
 			synthetic: true,
 			aborted: false,
-			usage,
+			...meta,
 		};
 	}
 
@@ -111,11 +144,11 @@ export function extractResult(message: AssistantMessage): SideResult {
 			response: `(API error: ${message.errorMessage ?? "unknown error"})`,
 			synthetic: true,
 			aborted: false,
-			usage,
+			...meta,
 		};
 	}
 
-	return { response: "No response received", synthetic: true, aborted: false, usage };
+	return { response: "No response received", synthetic: true, aborted: false, ...meta };
 }
 
 // ---------- Building the request ----------
@@ -326,9 +359,12 @@ export function appendPiMessagesSideTurns(
 	return { ...body, context: { ...body.context, messages } };
 }
 
+/** Why a captured body cannot be extended. */
+export type BodyMiss = "api-unsupported" | "body-shape" | "ends-with-system";
+
 /**
- * The captured body with the side turns appended, or undefined when it cannot
- * be reused and the context has to be rebuilt.
+ * The captured body with the side turns appended, or the reason it cannot be
+ * reused and the context has to be rebuilt.
  *
  * The API decides where the conversation lives, not the field names: Bedrock
  * also has `messages` and `system`, with entries of another shape. An API not
@@ -341,30 +377,31 @@ export function extendCapturedBody(
 	question: string,
 	model: Model<any>,
 	signal: AbortSignal,
-): unknown {
+): { body: unknown } | { miss: BodyMiss } {
 	switch (api) {
 		case "anthropic-messages":
 		case "openai-completions":
 		case "mistral-conversations":
-			if (!isMessagesBody(payload) || endsWithSystemMessage(payload)) return undefined;
-			return appendSideTurns(structuredClone(payload), turns, question);
+			if (!isMessagesBody(payload)) return { miss: "body-shape" };
+			if (endsWithSystemMessage(payload)) return { miss: "ends-with-system" };
+			return { body: appendSideTurns(structuredClone(payload), turns, question) };
 		case "openai-responses":
 		case "azure-openai-responses":
 		case "openai-codex-responses":
-			if (!isResponsesBody(payload)) return undefined;
-			return appendResponsesSideTurns(structuredClone(payload), turns, question);
+			if (!isResponsesBody(payload)) return { miss: "body-shape" };
+			return { body: appendResponsesSideTurns(structuredClone(payload), turns, question) };
 		case "google-generative-ai":
 		case "google-vertex":
-			if (!isGoogleBody(payload)) return undefined;
-			return appendGoogleSideTurns(structuredClone(payload), turns, question, signal);
+			if (!isGoogleBody(payload)) return { miss: "body-shape" };
+			return { body: appendGoogleSideTurns(structuredClone(payload), turns, question, signal) };
 		case "bedrock-converse-stream":
-			if (!isBedrockBody(payload)) return undefined;
-			return appendBedrockSideTurns(structuredClone(payload), turns, question);
+			if (!isBedrockBody(payload)) return { miss: "body-shape" };
+			return { body: appendBedrockSideTurns(structuredClone(payload), turns, question) };
 		case "pi-messages":
-			if (!isPiMessagesBody(payload)) return undefined;
-			return appendPiMessagesSideTurns(structuredClone(payload), turns, question, model);
+			if (!isPiMessagesBody(payload)) return { miss: "body-shape" };
+			return { body: appendPiMessagesSideTurns(structuredClone(payload), turns, question, model) };
 		default:
-			return undefined;
+			return { miss: "api-unsupported" };
 	}
 }
 
@@ -651,21 +688,44 @@ export interface SideRequestOptions {
 	signal: AbortSignal;
 	/** Called with the full answer text each time it grows. */
 	onText: (text: string) => void;
+	/**
+	 * Called with the body as the adapter is about to send it, and on the
+	 * snapshot path the captured body it was built on. Debug logging only:
+	 * unset, the rebuild path's body goes out without passing through here.
+	 */
+	onBody?: (sent: unknown, prefix: unknown) => void;
 }
 
 /** The message shown when there is no model to ask. Panel chrome, so Chinese. */
 export const NO_MODEL = "（当前没有选中模型，旁问没有发出。）";
 
 export async function runSideQuestion(options: SideRequestOptions): Promise<SideResult> {
-	const { ctx, pi, sessionId, question, history, signal, onText } = options;
+	const { ctx, pi, sessionId, question, history, signal, onText, onBody } = options;
 
 	const model = ctx.model;
 	if (!model) return { response: NO_MODEL, synthetic: true, aborted: false };
 
+	// Outside the guard, so a request that fails while it is being built still
+	// reports how far it got.
+	let trace: SideTrace | undefined;
 	try {
 		const turns = historyTurns(history);
-		const snapshot = getSnapshot(sessionId, model);
-		const payload = snapshot && extendCapturedBody(snapshot.api, snapshot.payload, turns, question, model, signal);
+		const lookup = getSnapshot(sessionId, model);
+		const snapshot = lookup.snapshot;
+		const extended = snapshot && extendCapturedBody(snapshot.api, snapshot.payload, turns, question, model, signal);
+		const payload = extended && "body" in extended ? extended.body : undefined;
+
+		trace = {
+			provider: model.provider,
+			modelId: model.id,
+			api: model.api,
+			path: payload === undefined ? "rebuild" : "snapshot",
+			historyTurns: turns.length,
+		};
+		const reason = lookup.miss ?? (extended && "miss" in extended ? extended.miss : undefined);
+		if (reason !== undefined) trace.reason = reason;
+		if (snapshot) trace.snapshotAgeMs = Date.now() - snapshot.capturedAt;
+		if (lookup.captureError !== undefined) trace.captureError = lookup.captureError;
 
 		let context: Context;
 		if (snapshot && payload !== undefined) {
@@ -692,7 +752,22 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 		// path the captured body already has them.
 		const settings = pi.getSettings?.();
 		const transport = sideTransport(model, settings?.transport);
+		if (transport !== undefined) trace.transport = transport;
 		const capturedHeaders = snapshot?.headers;
+
+		// Returning undefined keeps the body the adapter built, which is what the
+		// rebuild path sends.
+		const onPayload =
+			payload === undefined && !onBody
+				? undefined
+				: (built: unknown) => {
+						try {
+							onBody?.(payload ?? built, payload === undefined ? undefined : snapshot?.payload);
+						} catch {
+							// Logging must not stop the request.
+						}
+						return payload;
+					};
 
 		// Auth failures surface synchronously here on some providers, which is
 		// why the request is built inside the same guard that reads it.
@@ -707,7 +782,7 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 			...(capturedHeaders === undefined
 				? {}
 				: { transformHeaders: (fresh: ProviderHeaders) => replayHeaders(capturedHeaders, fresh) }),
-			...(payload === undefined ? {} : { onPayload: () => payload }),
+			...(onPayload === undefined ? {} : { onPayload }),
 		});
 
 		let text = "";
@@ -724,13 +799,15 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 				onText(text);
 			}
 		}
-		return extractResult(await stream.result());
+		return { ...extractResult(await stream.result()), trace };
 	} catch (error) {
-		if (signal.aborted) return { response: "", synthetic: false, aborted: true };
+		const traced = trace === undefined ? {} : { trace };
+		if (signal.aborted) return { response: "", synthetic: false, aborted: true, ...traced };
 		return {
 			response: `(API error: ${error instanceof Error ? error.message : String(error)})`,
 			synthetic: true,
 			aborted: false,
+			...traced,
 		};
 	}
 }
