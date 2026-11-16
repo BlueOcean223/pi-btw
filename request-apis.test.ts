@@ -374,3 +374,115 @@ describe("GitHub Copilot", () => {
 		}
 	});
 });
+
+/**
+ * Anthropic message threads: pi keeps, per session id, the reply the next
+ * request can continue from, and that request then sends only what is new.
+ *
+ * The side question shares the main loop's session id. These requests are
+ * answered, not stopped at the boundary, because the adapter records a thread
+ * only from a reply.
+ */
+describe("Anthropic message threads", () => {
+	const anthropic = model("anthropic-messages", { provider: "anthropic", baseUrl: "https://api.anthropic.com" });
+
+	function sse(id: string): string {
+		const event = (type: string, data: Record<string, unknown>) =>
+			`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+		return [
+			event("message_start", {
+				message: {
+					id,
+					type: "message",
+					role: "assistant",
+					model: anthropic.id,
+					content: [],
+					stop_reason: null,
+					usage: { input_tokens: 1, output_tokens: 0 },
+				},
+			}),
+			event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+			event("content_block_delta", { index: 0, delta: { type: "text_delta", text: `reply ${id}` } }),
+			event("content_block_stop", { index: 0 }),
+			event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }),
+			event("message_stop", {}),
+		].join("");
+	}
+
+	/** One session: a main loop that gets replies, and a side question beside it. */
+	function session(id: string) {
+		const bodies: Record<string, any>[] = [];
+		const transcript = conversation(false).messages;
+		const fetch = Object.assign(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				bodies.push(JSON.parse(String(init?.body)));
+				return new Response(sse(`msg_${bodies.length}`), { headers: { "content-type": "text/event-stream" } });
+			},
+			{ preconnect() {} },
+		);
+		const send = (context: Context, options?: SimpleStreamOptions) =>
+			streamSimple(anthropic, context, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch });
+		return {
+			/** Send the transcript as the main loop would, record the reply, and return the body sent. */
+			async main(keepSnapshot: boolean) {
+				const reply = await send(
+					{ messages: structuredClone(transcript) },
+					{
+						sessionId: id,
+						onPayload: (payload, m) => {
+							if (keepSnapshot) recordSnapshot({ sessionId: id, provider: m.provider, modelId: m.id, api: m.api, payload });
+							return undefined;
+						},
+					},
+				).result();
+				expect(reply.stopReason).toBe("stop");
+				transcript.push(reply);
+				return bodies.at(-1)!;
+			},
+			user(text: string) {
+				transcript.push({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+			},
+			async side() {
+				const result = await runSideQuestion({
+					ctx: {
+						model: anthropic,
+						thinkingLevel: "off",
+						modelRegistry: {
+							streamSimple: (_target: Model<any>, context: Context, options?: SimpleStreamOptions) => send(context, options),
+						},
+						sessionManager: { buildSessionProjection: () => ({ messages: structuredClone(transcript) }) },
+					} as unknown as ExtensionCommandContext,
+					pi: { getThinkingLevel: () => "off", getSettings: () => ({}) } as unknown as ExtensionAPI,
+					sessionId: id,
+					question: QUESTION,
+					history: [],
+					signal: new AbortController().signal,
+					onText() {},
+				});
+				return { result, body: bodies.at(-1)! };
+			},
+		};
+	}
+
+	for (const path of ["snapshot", "rebuild"] as const) {
+		test(`a side question on the ${path} path leaves the session's thread to the main loop`, async () => {
+			const s = session(`btw-threads-${path}`);
+			const first = await s.main(path === "snapshot");
+			expect(first.thread).toEqual({ type: "create" });
+
+			const side = await s.side();
+			expect(side.result.trace?.path).toBe(path);
+			expect(side.result.synthetic).toBe(false);
+			// A full request of its own: no thread started, none continued.
+			expect(side.body.thread).toBeUndefined();
+			expect(side.body.system).toBeDefined();
+			expect(JSON.stringify(side.body.messages.at(-1))).toContain(QUESTION);
+
+			// The main loop's next request still continues from its own last reply.
+			s.user("And the lexer?");
+			const second = await s.main(false);
+			expect(second.thread).toEqual({ type: "continue", previous_message_id: "msg_1" });
+			expect(second.messages).toHaveLength(1);
+		});
+	}
+});

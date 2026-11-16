@@ -127,6 +127,12 @@ describe("extractResult", () => {
 		expect(result.fallbackNotice).toContain("claude-haiku-4-5-20251001");
 	});
 
+	/** pi-messages providers report the answering model even when it is the one requested. */
+	test("a provider naming the requested model as the one that answered carries no notice", () => {
+		const result = extractResult(answer({ content: [text("hi")], responseModel: "claude-sonnet-5" }));
+		expect(result.fallbackNotice).toBeUndefined();
+	});
+
 	/** Without `input`, a provider that never reports a cache write shows no sign of a miss. */
 	test("usage is kept for verification, including the uncached input", () => {
 		const usage: Usage = { ...NO_USAGE, input: 40, output: 7, cacheRead: 12000, cacheWrite: 30 };

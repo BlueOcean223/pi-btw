@@ -156,7 +156,7 @@ describe("Responses request cache reuse", () => {
 		const h = harness();
 		const main = await h.main();
 		const side = await h.side();
-		for (const header of ["session_id", "x-client-request-id"]) {
+		for (const header of ["session-id", "x-client-request-id"]) {
 			expect(main.headers.get(header)).toBe(sessionId);
 			expect(side.headers.get(header)).toBe(sessionId);
 		}
@@ -169,7 +169,7 @@ describe("Responses request cache reuse", () => {
 		expect(h.requests).toHaveLength(1);
 		expect(h.transcriptReads()).toBe(1);
 		expect(side.body.prompt_cache_key).toBe(sessionId);
-		expect(side.headers.get("session_id")).toBe(sessionId);
+		expect(side.headers.get("session-id")).toBe(sessionId);
 		expect(side.headers.get("x-client-request-id")).toBe(sessionId);
 	});
 

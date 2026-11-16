@@ -101,11 +101,13 @@ export function extractResult(message: AssistantMessage): SideResult {
 			}
 		: undefined;
 	const meta = { usage, stopReason: message.stopReason };
-	// The provider only sets `responseModel` when it answered with something
-	// other than what was asked for.
-	const fallbackNotice = message.responseModel
-		? `Answered by ${message.responseModel} instead of ${message.model}.`
-		: undefined;
+	// `responseModel` is the model the provider says answered. Some adapters set
+	// it only when that differs from the request; pi-messages providers always
+	// report it, so it can be the model that was asked for.
+	const fallbackNotice =
+		message.responseModel && message.responseModel !== message.model
+			? `Answered by ${message.responseModel} instead of ${message.model}.`
+			: undefined;
 
 	if (message.stopReason === "aborted") {
 		return { response: "", synthetic: false, aborted: true, ...meta };
@@ -776,6 +778,13 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 			// Adapters also use this for HTTP session routing; preserving the body
 			// alone cannot preserve those headers. The rebuild path needs it too.
 			sessionId,
+			// The session id also keys the provider's continuation state, such as
+			// an Anthropic message thread: which reply the next request continues
+			// from. A side question is not the next turn of that conversation. Left
+			// on, it continues from the main loop's last reply or records its own in
+			// that reply's place, and the main loop's next request has to resend
+			// everything. A pi without the option ignores it.
+			disableContinuation: true,
 			...(level === "off" ? {} : { reasoning: level }),
 			...(transport === undefined ? {} : { transport }),
 			...(settings?.thinkingBudgets === undefined ? {} : { thinkingBudgets: settings.thinkingBudgets }),
