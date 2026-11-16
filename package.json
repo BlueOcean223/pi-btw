@@ -21,12 +21,14 @@
 	},
 	"scripts": {
 		"test": "bun test ./*.test.ts",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"verify-pack": "node scripts/verify-pack.mjs",
+		"prepublishOnly": "bun run test && bun run typecheck && bun run verify-pack"
 	},
 	"pi": {
 		"extensions": ["./index.ts"]
 	},
-	"files": ["index.ts", "debug.ts", "history.ts", "panel.ts", "prompt.ts", "request.ts", "snapshot.ts", "README.zh-CN.md"],
+	"files": ["index.ts", "debug.ts", "history.ts", "panel.ts", "prompt.ts", "request.ts", "snapshot.ts", "README.zh-CN.md", "CHANGELOG.md"],
 	"keywords": ["pi-package", "pi", "pi-coding-agent", "side-question", "btw", "tui"],
 	"peerDependencies": {
 		"@earendil-works/pi-agent-core": "*",

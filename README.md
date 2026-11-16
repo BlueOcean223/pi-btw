@@ -46,14 +46,26 @@ Escape is the only key that cancels. In Claude Code the panel can be put away an
 ## Install
 
 ```bash
-pi package add @blueocean223/pi-btw
+pi install npm:@blueocean223/pi-btw
 ```
 
-Or point Pi at a checkout:
+Restart pi, or run `/reload` inside a session. Add `-l` to install into the project (`.pi/settings.json`) instead of globally, and `pi remove npm:@blueocean223/pi-btw` to uninstall.
+
+To try it for a single run without installing:
 
 ```bash
-pi --extension ./index.ts
+pi -e npm:@blueocean223/pi-btw
 ```
+
+**From source (for development)**
+
+```bash
+git clone https://github.com/BlueOcean223/pi-btw.git
+cd pi-btw
+pi install "$(pwd)"
+```
+
+A local path is added to settings without copying, so edits apply on the next `/reload`.
 
 ## Notes
 
@@ -115,6 +127,8 @@ bun run typecheck
 ```
 
 The tests and the type check import the packages pi supplies at runtime (`@earendil-works/*`, `typebox`). `bun install` leaves them out (`bunfig.toml`), so they come from the pi you run: link them from your pi install into `node_modules/` here or in a parent directory.
+
+`npm publish` runs the tests, the type check and `scripts/verify-pack.mjs` first; the script checks the tarball npm would ship against the import graph (nothing missing, no tests or local notes included).
 
 ## License
 

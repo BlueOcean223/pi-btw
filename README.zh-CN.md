@@ -46,14 +46,26 @@ Pi 里已经有三条路能问，每条都有代价：
 ## 安装
 
 ```bash
-pi package add @blueocean223/pi-btw
+pi install npm:@blueocean223/pi-btw
 ```
 
-或者直接指向本地目录：
+然后重启 pi，或在会话内执行 `/reload`。加 `-l` 可以装到项目里（写 `.pi/settings.json`）而不是全局；卸载用 `pi remove npm:@blueocean223/pi-btw`。
+
+只想临时试一次、不写进配置：
 
 ```bash
-pi --extension ./index.ts
+pi -e npm:@blueocean223/pi-btw
 ```
+
+**从源码安装（开发用）**
+
+```bash
+git clone https://github.com/BlueOcean223/pi-btw.git
+cd pi-btw
+pi install "$(pwd)"
+```
+
+本地路径只会写进设置、不会被复制，所以改完代码 `/reload` 一下就生效。
 
 ## 几点说明
 
@@ -114,6 +126,8 @@ bun run typecheck
 ```
 
 测试和类型检查会 import pi 在运行时提供的包（`@earendil-works/*`、`typebox`）。`bun install` 不安装它们（见 `bunfig.toml`），所以它们来自你正在运行的 pi：把它们从 pi 的安装目录链接到本目录或上级目录的 `node_modules/` 下。
+
+`npm publish` 前会先跑测试、类型检查和 `scripts/verify-pack.mjs`：它按 import 关系检查 npm 实际要打包的文件（不缺文件，也不带测试和本地笔记）。
 
 ## 许可
 
