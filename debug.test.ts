@@ -67,7 +67,15 @@ function lines(): Record<string, unknown>[] {
 
 describe("debugMode", () => {
 	test("is off when unset, empty, or set to an off value", () => {
-		for (const value of [undefined, "", "  ", "0", "false", "OFF"]) expect(debugMode(value)).toBe("off");
+		// Passing `undefined` reads the environment, where a shell used for
+		// debugging has the variable set.
+		const inherited = process.env.PI_BTW_DEBUG;
+		delete process.env.PI_BTW_DEBUG;
+		try {
+			for (const value of [undefined, "", "  ", "0", "false", "OFF"]) expect(debugMode(value)).toBe("off");
+		} finally {
+			if (inherited !== undefined) process.env.PI_BTW_DEBUG = inherited;
+		}
 	});
 
 	test("writes bodies only when asked for by name", () => {
