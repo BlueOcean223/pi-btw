@@ -1,6 +1,6 @@
 {
 	"name": "@blueocean223/pi-btw",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"description": "/btw for pi: ask a side question against the main conversation's context without interrupting the running task",
 	"license": "MIT",
 	"author": "BlueOcean223",
