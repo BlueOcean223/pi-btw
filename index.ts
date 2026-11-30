@@ -22,6 +22,7 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
 import {
+	abortAllInflight,
 	appendExchange,
 	clearHistory,
 	clearInflight,
@@ -88,6 +89,10 @@ export default function btw(pi: ExtensionAPI) {
 	// Observe only, like the body hook: the handler must not edit the headers.
 	pi.on("before_provider_headers", (event) => {
 		notePendingHeaders(event.headers);
+	});
+
+	pi.on("session_shutdown", () => {
+		abortAllInflight();
 	});
 
 	pi.registerCommand("btw", {

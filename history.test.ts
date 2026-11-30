@@ -7,6 +7,7 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
+	abortAllInflight,
 	appendExchange,
 	clearHistory,
 	clearInflight,
@@ -108,5 +109,26 @@ describe("open requests", () => {
 		request.listeners.add(() => calls++);
 		notifyInflight(request);
 		expect(calls).toBe(2);
+	});
+
+	test("abortAllInflight aborts every open request, clears tracking, and keeps stored history intact", () => {
+		appendExchange("s1", exchange("kept"));
+		const first = open("s1", "a");
+		const second = open("s2", "b");
+		const settled = open("s3", "c");
+		settled.result = { response: "done", synthetic: false, aborted: false };
+		setInflight(first);
+		setInflight(second);
+		setInflight(settled);
+
+		abortAllInflight();
+
+		expect(first.controller.signal.aborted).toBe(true);
+		expect(second.controller.signal.aborted).toBe(true);
+		expect(settled.controller.signal.aborted).toBe(false);
+		expect(getInflight("s1")).toBeUndefined();
+		expect(getInflight("s2")).toBeUndefined();
+		expect(getInflight("s3")).toBeUndefined();
+		expect(getHistory("s1").map((e) => e.question)).toEqual(["kept"]);
 	});
 });

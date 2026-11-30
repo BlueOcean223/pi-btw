@@ -94,6 +94,20 @@ export function clearInflight(request: Inflight): void {
 	if (inflight.get(request.sessionId) === request) inflight.delete(request.sessionId);
 }
 
+/**
+ * Abort and clear every open side-question request.
+ *
+ * Called on `session_shutdown` so `/reload`, session switches, and exit never
+ * leave collapsed background streams running against a torn-down session.
+ */
+export function abortAllInflight(): void {
+	const open = [...inflight.values()];
+	inflight.clear();
+	for (const request of open) {
+		if (request.result === undefined) request.controller.abort();
+	}
+}
+
 export function notifyInflight(request: Inflight): void {
 	for (const listener of request.listeners) listener();
 }
