@@ -3,7 +3,8 @@
  * be checked without a terminal.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { KeybindingsManager, Markdown, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { bodyHeight, createPanel, HISTORY_WINDOW, HOST_ROWS, historyWindow, type PanelItem } from "./panel.ts";
 
 describe("historyWindow", () => {
@@ -73,24 +74,35 @@ describe("bodyHeight", () => {
 });
 
 /** A panel wired to stub deps, with the calls it made recorded. */
-function mount(questions: string[], options: { rows?: number; answer?: (question: string) => string } = {}) {
+function mount(
+	questions: string[],
+	options: {
+		rows?: number;
+		answer?: (question: string) => string;
+		notice?: (question: string) => string | undefined;
+		keybindings?: KeybindingsManager | Record<string, unknown>;
+		subscribe?: (onChange: () => void) => () => void;
+	} = {},
+) {
 	const answer = options.answer ?? ((question: string) => `answer to ${question}`);
+	const notice = options.notice ?? (() => undefined);
 	const items: PanelItem[] = questions.map((question) => ({
 		question,
 		text: () => answer(question),
 		pending: () => false,
-		notice: () => undefined,
+		notice: () => notice(question),
 	}));
 	const calls = { cleared: [] as number[], copied: [] as string[], exits: [] as string[] };
 	const factory = createPanel({
 		items,
+		subscribe: options.subscribe,
 		clearHistory: (keptIndex) => calls.cleared.push(keptIndex),
 		copy: (text) => calls.copied.push(text),
 		notify: () => {},
 	});
 	const tui = { terminal: { rows: options.rows ?? 40, columns: 80 }, requestRender: () => {} };
 	const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t, italic: (t: string) => t };
-	const panel = factory(tui as never, theme as never, undefined as never, (exit) => calls.exits.push(exit));
+	const panel = factory(tui as never, theme as never, options.keybindings as never, (exit) => calls.exits.push(exit));
 	return { panel, items, calls, tui };
 }
 
@@ -172,5 +184,133 @@ describe("letter keys under terminal keyboard protocols", () => {
 			expect(calls.cleared).toEqual([0]);
 			expect(items.map((i) => i.question)).toEqual(["older"]);
 		}
+	});
+});
+
+describe("Markdown reuse", () => {
+	test("reuses one Markdown instance across streaming deltas and skips setText while scrolling", () => {
+		let liveText = Array.from({ length: 30 }, (_, i) => `paragraph ${i + 1}`).join("\n\n");
+		let onChange: (() => void) | undefined;
+
+		const setTextCalls: Markdown[] = [];
+		const renderOutputs: (readonly string[])[] = [];
+		const realSetText = Markdown.prototype.setText;
+		const realRender = Markdown.prototype.render;
+		const realInvalidate = Markdown.prototype.invalidate;
+		const invalidateCalls: Markdown[] = [];
+
+		const sSet = spyOn(Markdown.prototype, "setText").mockImplementation(function (this: Markdown, text: string) {
+			setTextCalls.push(this);
+			return realSetText.call(this, text);
+		});
+		const sRender = spyOn(Markdown.prototype, "render").mockImplementation(function (this: Markdown, width: number) {
+			const out = realRender.call(this, width);
+			renderOutputs.push(out);
+			return out;
+		});
+		const sInv = spyOn(Markdown.prototype, "invalidate").mockImplementation(function (this: Markdown) {
+			invalidateCalls.push(this);
+			return realInvalidate.call(this);
+		});
+
+		try {
+			const { panel } = mount(["q"], {
+				rows: 20,
+				answer: () => liveText,
+				notice: () => "Fallback notice",
+				subscribe: (cb) => {
+					onChange = cb;
+					return () => {
+						onChange = undefined;
+					};
+				},
+			});
+
+			// First render populates notice + answer Markdown instances.
+			const first = panel.render(60);
+			expect(first.join("\n")).toContain("paragraph 30");
+			expect(setTextCalls).toHaveLength(2);
+			const answerInstance = setTextCalls[1]!;
+			const noticeInstance = setTextCalls[0]!;
+			expect(answerInstance).not.toBe(noticeInstance);
+
+			// Streaming update only updates the existing answer Markdown instance.
+			liveText += "\n\nparagraph 31";
+			onChange?.();
+			const afterDelta = panel.render(60);
+			expect(afterDelta.join("\n")).toContain("paragraph 31");
+			expect(setTextCalls).toHaveLength(3);
+			expect(setTextCalls[2]).toBe(answerInstance);
+
+			// Scrolling up/down does not call setText again and never mutates cached Markdown output.
+			const snapshotBeforeScroll = [...renderOutputs.at(-1)!];
+			panel.handleInput?.("\x1b[A"); // up
+			panel.render(60);
+			panel.handleInput?.("\x1b[B"); // down
+			panel.render(60);
+			expect(setTextCalls).toHaveLength(3);
+			expect(renderOutputs.at(-1)).toEqual(snapshotBeforeScroll);
+
+			// Panel invalidation propagates to both Markdown instances.
+			panel.invalidate?.();
+			expect(invalidateCalls).toContain(noticeInstance);
+			expect(invalidateCalls).toContain(answerInstance);
+		} finally {
+			sSet.mockRestore();
+			sRender.mockRestore();
+			sInv.mockRestore();
+		}
+	});
+});
+
+describe("dynamic hintRow keybindings", () => {
+	test("keeps default Chinese hints with default KeybindingsManager or missing keybindings", () => {
+		const expected = "Esc 中止  ·  Ctrl+] 收起  ·  ↑↓ 滚动  ·  [ ] 切换  ·  c 复制  ·  x 清历史";
+		const withoutManager = mount(["q"]);
+		expect(withoutManager.panel.render(100).at(-1)).toBe(expected);
+
+		const withDefault = mount(["q"], { keybindings: new KeybindingsManager(TUI_KEYBINDINGS) });
+		expect(withDefault.panel.render(100).at(-1)).toBe(expected);
+
+		const withPartial = mount(["q"], { keybindings: { matches: () => false } });
+		expect(withPartial.panel.render(100).at(-1)).toBe(expected);
+	});
+
+	test("reflects remapped cancel, scroll, and confirm/submit keys from keybindings", () => {
+		const kb = new KeybindingsManager(TUI_KEYBINDINGS, {
+			"tui.select.cancel": "ctrl+g",
+			"tui.select.up": "k",
+			"tui.select.down": "j",
+			"tui.select.confirm": "ctrl+y",
+		});
+		const { panel } = mount(["q"], { keybindings: kb });
+		expect(panel.render(100).at(-1)).toBe(
+			"Ctrl+g 中止  ·  Ctrl+y/Ctrl+] 收起  ·  k/j 滚动  ·  [ ] 切换  ·  c 复制  ·  x 清历史",
+		);
+	});
+
+	test("falls back to default labels when bindings are explicitly unmapped", () => {
+		const kb = new KeybindingsManager(TUI_KEYBINDINGS, {
+			"tui.select.cancel": [],
+			"tui.select.up": [],
+			"tui.select.down": [],
+			"tui.select.confirm": [],
+			"tui.input.submit": [],
+		});
+		const { panel } = mount(["q"], { keybindings: kb });
+		expect(panel.render(100).at(-1)).toBe(
+			"Esc 中止  ·  Ctrl+] 收起  ·  ↑↓ 滚动  ·  [ ] 切换  ·  c 复制  ·  x 清历史",
+		);
+	});
+
+	test("drops trailing hints cleanly on narrow widths without cutting mid-hint", () => {
+		const kb = new KeybindingsManager(TUI_KEYBINDINGS, {
+			"tui.select.cancel": "ctrl+g",
+			"tui.select.up": "ctrl+p",
+			"tui.select.down": "ctrl+n",
+		});
+		const { panel } = mount(["q"], { keybindings: kb });
+		const row = panel.render(30).at(-1)!;
+		expect(row).toBe("Ctrl+g 中止  ·  Ctrl+] 收起");
 	});
 });

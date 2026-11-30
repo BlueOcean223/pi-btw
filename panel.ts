@@ -108,6 +108,50 @@ export function historyWindow(
 	return { start, shown, hidden: start };
 }
 
+const SPECIAL_KEY_LABELS: Record<string, string> = {
+	escape: "Esc",
+	esc: "Esc",
+	enter: "Enter",
+	return: "Enter",
+	space: "Space",
+	tab: "Tab",
+	backspace: "Backspace",
+	delete: "Del",
+	up: "↑",
+	down: "↓",
+	left: "←",
+	right: "→",
+	pageup: "PgUp",
+	pagedown: "PgDn",
+	home: "Home",
+	end: "End",
+};
+
+const MODIFIER_LABELS: Record<string, string> = {
+	ctrl: "Ctrl",
+	alt: "Alt",
+	shift: "Shift",
+	meta: "Meta",
+	super: "Super",
+};
+
+/** Format a `KeyId` (e.g. `"escape"`, `"ctrl+p"`) for the panel's hint row. */
+function formatKeyLabel(key: string): string {
+	if (key === "+") return "+";
+	const parts: string[] = [];
+	let rest = key;
+	while (true) {
+		const sep = rest.indexOf("+");
+		if (sep <= 0 || sep === rest.length - 1) break;
+		const mod = MODIFIER_LABELS[rest.slice(0, sep).toLowerCase()];
+		if (!mod) break;
+		parts.push(mod);
+		rest = rest.slice(sep + 1);
+	}
+	parts.push(SPECIAL_KEY_LABELS[rest.toLowerCase()] ?? rest);
+	return parts.join("+");
+}
+
 export function createPanel(deps: PanelDeps) {
 	return (
 		tui: TUI,
@@ -116,6 +160,13 @@ export function createPanel(deps: PanelDeps) {
 		done: (exit: PanelExit) => void,
 	): Component & { dispose(): void } => {
 		const markdownTheme = getMarkdownTheme();
+		// Reuse Markdown instances across streaming deltas and scroll steps so
+		// pi-tui keeps its per-block render and syntax-highlight caches instead
+		// of re-lexing the whole answer on every frame.
+		const noticeMarkdown = new Markdown("", 0, 0, markdownTheme);
+		const answerMarkdown = new Markdown("", 0, 0, markdownTheme);
+		let renderedNotice = "";
+		let renderedAnswer = "";
 		const items = deps.items;
 
 		let cursor = Math.max(0, items.length - 1);
@@ -137,6 +188,9 @@ export function createPanel(deps: PanelDeps) {
 			const resolver = typeof keybindings?.matches === "function" ? keybindings : undefined;
 			return (data: string) => (resolver ? resolver.matches(data, id) : matchesKey(data, fallback));
 		};
+
+		const keysOf = (id: Parameters<KeybindingsManager["getKeys"]>[0]): string[] =>
+			typeof keybindings?.getKeys === "function" ? keybindings.getKeys(id) : [];
 
 		const isCancel = bound("tui.select.cancel", "escape");
 		const isUp = bound("tui.select.up", "up");
@@ -182,10 +236,23 @@ export function createPanel(deps: PanelDeps) {
 			if (!item) return [];
 			const lines: string[] = [];
 			const notice = item.notice();
-			if (notice) lines.push(...new Markdown(`⚠ ${notice}`, 0, 0, markdownTheme).render(width));
+			if (notice) {
+				const noticeText = `⚠ ${notice}`;
+				if (noticeText !== renderedNotice) {
+					noticeMarkdown.setText(noticeText);
+					renderedNotice = noticeText;
+				}
+				lines.push(...noticeMarkdown.render(width));
+			}
 
 			const text = item.text();
-			if (text) lines.push(...new Markdown(text, 0, 0, markdownTheme).render(width));
+			if (text) {
+				if (text !== renderedAnswer) {
+					answerMarkdown.setText(text);
+					renderedAnswer = text;
+				}
+				lines.push(...answerMarkdown.render(width));
+			}
 			if (item.pending()) lines.push(theme.fg("dim", "正在回答…"));
 			else if (!text) lines.push(theme.fg("dim", "（没有内容）"));
 			return lines;
@@ -197,7 +264,28 @@ export function createPanel(deps: PanelDeps) {
 		 * the key it was about to name is the one the reader was looking for.
 		 */
 		function hintRow(width: number): string {
-			const hints = ["Esc 中止", "Ctrl+] 收起", "↑↓ 滚动", "[ ] 切换", "c 复制", "x 清历史"];
+			const cancelKey = keysOf("tui.select.cancel")[0];
+			const cancelLabel = cancelKey ? formatKeyLabel(cancelKey) : "Esc";
+
+			const customCollapse = [...keysOf("tui.select.confirm"), ...keysOf("tui.input.submit")].find(
+				(key) => key !== "enter" && key !== COLLAPSE_KEY,
+			);
+			const collapseLabel = customCollapse ? `${formatKeyLabel(customCollapse)}/Ctrl+]` : "Ctrl+]";
+
+			const upKey = keysOf("tui.select.up")[0];
+			const downKey = keysOf("tui.select.down")[0];
+			const upLabel = upKey ? formatKeyLabel(upKey) : "↑";
+			const downLabel = downKey ? formatKeyLabel(downKey) : "↓";
+			const scrollLabel = upLabel === "↑" && downLabel === "↓" ? "↑↓" : `${upLabel}/${downLabel}`;
+
+			const hints = [
+				`${cancelLabel} 中止`,
+				`${collapseLabel} 收起`,
+				`${scrollLabel} 滚动`,
+				"[ ] 切换",
+				"c 复制",
+				"x 清历史",
+			];
 			let row = "";
 			for (const hint of hints) {
 				const next = row ? `${row}  ·  ${hint}` : hint;
@@ -263,6 +351,8 @@ export function createPanel(deps: PanelDeps) {
 			render,
 			invalidate() {
 				cachedLines = undefined;
+				noticeMarkdown.invalidate();
+				answerMarkdown.invalidate();
 			},
 			dispose() {
 				unsubscribe?.();
