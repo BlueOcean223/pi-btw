@@ -19,6 +19,7 @@ import {
 	appendSideTurns,
 	bodyEndsOnToolResult,
 	bodyHasImages,
+	bodyIsAgentInitiated,
 	endsWithSystemMessage,
 	extendCapturedBody,
 	extractResult,
@@ -224,6 +225,64 @@ describe("extendCapturedBody", () => {
 		expect(extend("anthropic-messages", body)).toEqual({ miss: "ends-with-system" });
 	});
 
+	test("an Anthropic body ending on an effort marker is reused with the marker moved to the end", () => {
+		const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+		const body = {
+			model: "claude-sonnet-5-5",
+			system: "p",
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
+				effortMarker,
+			],
+		};
+		const original = structuredClone(body);
+		const after = extendCapturedBody(
+			"anthropic-messages",
+			body,
+			[{ question: "q1", answer: "a1" }],
+			"q2",
+			model,
+			signal,
+		) as { body: MessagesBody };
+		expect(after.body.messages).toEqual([
+			{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+			{ role: "user", content: wrapQuestion("q2") },
+			effortMarker,
+		]);
+		expect(body).toEqual(original);
+	});
+
+	test("an Anthropic body with a real system update right before an effort marker is still rebuilt", () => {
+		const body = {
+			model: "claude-sonnet-5-5",
+			system: "p",
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "hi" }] },
+				{ role: "system", content: [{ type: "text", text: 'Updated system prompt section "preamble"' }] },
+				{ role: "system", content: [], output_config: { effort: "high" } },
+			],
+		};
+		expect(extend("anthropic-messages", body)).toEqual({ miss: "ends-with-system" });
+	});
+
+	test("an OpenAI Completions body ending on a mid-conversation system update is reused", () => {
+		const body = {
+			model: "kimi-k3",
+			messages: [
+				{ role: "system", content: "base" },
+				{ role: "user", content: "hi" },
+				{ role: "system", content: "Updated prompt section" },
+			],
+		};
+		const after = extend("openai-completions", body) as { body: MessagesBody };
+		expect(after.body.messages).toEqual([
+			...body.messages,
+			{ role: "user", content: wrapQuestion("q") },
+		]);
+	});
+
 	test("the captured body is copied, not appended to in place", () => {
 		const body = { model: "m", contents: [{ role: "user", parts: [{ text: "hi" }] }], config: {} };
 		extend("google-generative-ai", body);
@@ -307,7 +366,88 @@ describe("placeholderContext", () => {
 		expect(bodyEndsOnToolResult({ messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t" }] }] })).toBe(true);
 		expect(bodyEndsOnToolResult({ messages: [{ role: "tool", tool_call_id: "t", content: "ok" }] })).toBe(true);
 		expect(bodyEndsOnToolResult({ input: [{ type: "function_call_output", call_id: "t", output: "ok" }] })).toBe(true);
+		expect(bodyEndsOnToolResult({ input: [{ type: "custom_tool_call_output", call_id: "t", output: "ok" }] })).toBe(true);
 		expect(bodyEndsOnToolResult({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })).toBe(false);
+	});
+
+	test("trailing effort markers do not hide a tool result or turn a user turn into one", () => {
+		const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+		const configUpdate = { type: "configuration_update", reasoning: { effort: "high" } };
+		expect(
+			bodyEndsOnToolResult({
+				messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t" }] }, effortMarker],
+			}),
+		).toBe(true);
+		expect(
+			bodyEndsOnToolResult({
+				input: [{ type: "function_call_output", call_id: "t", output: "ok" }, configUpdate],
+			}),
+		).toBe(true);
+		expect(
+			bodyEndsOnToolResult({
+				input: [{ type: "custom_tool_call_output", call_id: "t", output: "ok" }, configUpdate],
+			}),
+		).toBe(true);
+		expect(
+			bodyEndsOnToolResult({
+				messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, effortMarker],
+			}),
+		).toBe(false);
+		expect(
+			bodyEndsOnToolResult({
+				input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }, configUpdate],
+			}),
+		).toBe(false);
+		expect(bodyEndsOnToolResult({ input: [{ role: "developer", content: "update" }] })).toBe(false);
+	});
+
+	test("agent-initiated endings cover tool results and mid-convo system/tool updates behind effort markers", () => {
+		const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+		const configUpdate = { type: "configuration_update", reasoning: { effort: "high" } };
+
+		expect(
+			bodyIsAgentInitiated({
+				messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t" }] }, effortMarker],
+			}),
+		).toBe(true);
+		expect(
+			bodyIsAgentInitiated({
+				input: [{ type: "function_call_output", call_id: "t", output: "ok" }, configUpdate],
+			}),
+		).toBe(true);
+		expect(
+			bodyIsAgentInitiated({
+				input: [{ role: "developer", content: "Updated prompt" }, configUpdate],
+			}),
+		).toBe(true);
+		expect(
+			bodyIsAgentInitiated({
+				input: [{ type: "additional_tools", role: "developer", tools: [] }, configUpdate],
+			}),
+		).toBe(true);
+		expect(
+			bodyIsAgentInitiated({
+				input: [{ role: "system", content: "Updated prompt" }],
+			}),
+		).toBe(true);
+		expect(
+			bodyIsAgentInitiated({
+				messages: [{ role: "system", content: "Updated prompt" }],
+			}),
+		).toBe(true);
+
+		expect(
+			bodyIsAgentInitiated({
+				messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, effortMarker],
+			}),
+		).toBe(false);
+		expect(
+			bodyIsAgentInitiated({
+				input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }, configUpdate],
+			}),
+		).toBe(false);
+		expect(bodyIsAgentInitiated({ input: [configUpdate] })).toBe(false);
+		expect(bodyIsAgentInitiated(undefined)).toBe(false);
 	});
 
 	test("an image anywhere in a captured body is found", () => {
@@ -371,6 +511,26 @@ describe("endsWithSystemMessage", () => {
 	test("leaves an ordinary body alone", () => {
 		expect(endsWithSystemMessage({ system: "base", messages: [{ role: "user", content: "hi" }] })).toBe(false);
 		expect(endsWithSystemMessage({ system: "base", messages: [] })).toBe(false);
+	});
+
+	test("ignores a trailing Anthropic effort marker, but still catches a real system update before it", () => {
+		const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+		expect(
+			endsWithSystemMessage({
+				system: "base",
+				messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, effortMarker],
+			}),
+		).toBe(false);
+		expect(
+			endsWithSystemMessage({
+				system: "base",
+				messages: [
+					{ role: "user", content: [{ type: "text", text: "hi" }] },
+					{ role: "system", content: [{ type: "text", text: 'Updated system prompt section "preamble"' }] },
+					effortMarker,
+				],
+			}),
+		).toBe(true);
 	});
 });
 
@@ -544,5 +704,34 @@ describe("sessionTranscript", () => {
 		const older = { buildContextEntries: () => session.buildContextEntries() } as unknown as SessionManager;
 
 		expect(sessionTranscript(older)).toEqual(sessionTranscript(session));
+	});
+
+	test("blockImages replaces user and toolResult images and collapses consecutive placeholders", () => {
+		const png = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+		const session = SessionManager.inMemory("/tmp");
+		session.appendMessage({ role: "user", content: [text("look:"), png, png], timestamp: 0 });
+		session.appendMessage(
+			answer({ content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], stopReason: "toolUse" }),
+		);
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: "t1",
+			toolName: "read",
+			content: [png, text("after"), png],
+			isError: false,
+			timestamp: 0,
+		});
+
+		const unblocked = sessionTranscript(session);
+		expect(unblocked[0]).toMatchObject({ content: [text("look:"), png, png] });
+
+		const blocked = sessionTranscript(session, { blockImages: true });
+		expect(blocked[0]).toMatchObject({ content: [text("look:"), text("Image reading is disabled.")] });
+		expect(blocked[2]).toMatchObject({
+			content: [text("Image reading is disabled."), text("after"), text("Image reading is disabled.")],
+		});
+		expect(JSON.stringify(blocked)).not.toContain('"type":"image"');
+		// Original session transcript is not mutated in place.
+		expect(sessionTranscript(session)[0]).toMatchObject({ content: [text("look:"), png, png] });
 	});
 });

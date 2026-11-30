@@ -23,10 +23,11 @@ export interface Snapshot {
 	api: string;
 	payload: unknown;
 	/**
-	 * The headers the main loop's request wrapper settled on for this request:
-	 * session routing such as OpenCode's, attribution, and whatever
-	 * `before_provider_headers` handlers added. The side question does not go
-	 * through that wrapper, so these are the only copy it can get.
+	 * The headers observed by `before_provider_headers` for this request:
+	 * whatever extension `before_provider_headers` handlers added, along with
+	 * any routing or attribution headers older pi request wrappers attached
+	 * there. The side question does not run `before_provider_headers`, so this
+	 * snapshot is the only copy it can get.
 	 */
 	headers?: ProviderHeaders;
 	/** When the body was kept. A cache entry expires on the provider's clock, not on ours. */

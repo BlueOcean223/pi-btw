@@ -373,6 +373,383 @@ describe("GitHub Copilot", () => {
 			expect(captured[1]!.get("x-initiator")).toBe("agent");
 		}
 	});
+
+	async function runCopilotPair(m: Model<any>, context: Context, thinkingLevel: "off" | "high" = "high") {
+		resetSnapshot();
+		const captured: Wire[] = [];
+		let transcriptReads = 0;
+		const fetch = Object.assign(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				captured.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+				throw new Error("offline test: request captured");
+			},
+			{ preconnect() {} },
+		);
+		await streamSimple(m, context, {
+			apiKey: "offline-test-key",
+			maxRetries: 0,
+			sessionId,
+			...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
+			fetch,
+			onPayload: (payload) => {
+				recordSnapshot({ sessionId, provider: m.provider, modelId: m.id, api: m.api, payload });
+				return undefined;
+			},
+		}).result();
+		const sideResult = await runSideQuestion({
+			ctx: {
+				model: m,
+				thinkingLevel,
+				modelRegistry: {
+					streamSimple: (target: Model<any>, c: Context, options?: SimpleStreamOptions) =>
+						streamSimple(target, c, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch }),
+				},
+				sessionManager: {
+					buildSessionProjection: () => {
+						transcriptReads++;
+						return { messages: structuredClone(context.messages) };
+					},
+				},
+			} as unknown as ExtensionCommandContext,
+			pi: { getThinkingLevel: () => thinkingLevel, getSettings: () => ({}) } as unknown as ExtensionAPI,
+			sessionId,
+			question: QUESTION,
+			history: [],
+			signal: new AbortController().signal,
+			onText() {},
+		});
+		expect(captured).toHaveLength(2);
+		return { main: captured[0]!, side: captured[1]!, sideResult, transcriptReads };
+	}
+
+	test("Copilot GPT-6.x keeps X-Initiator accurate behind trailing configuration_update and moves it to the end", async () => {
+		const gpt6 = model("openai-responses", {
+			id: "gpt-6-astra",
+			provider: "github-copilot",
+			reasoning: true,
+			compat: {
+				supportsMidConvoEffort: true,
+				supportsMidConvoSystemMessages: true,
+				supportsAdditionalTools: true,
+			},
+		});
+
+		// Tool result followed by configuration_update -> agent
+		const afterTool = await runCopilotPair(gpt6, afterTools("openai-responses"));
+		expect(afterTool.transcriptReads).toBe(0);
+		expect(afterTool.main.body.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(afterTool.side.body.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(afterTool.side.body.input.at(-2)).toEqual({
+			role: "user",
+			content: [{ type: "input_text", text: wrapQuestion(QUESTION) }],
+		});
+		expect(afterTool.main.headers.get("x-initiator")).toBe("agent");
+		expect(afterTool.side.headers.get("x-initiator")).toBe("agent");
+
+		// Mid-convo additional_tools update followed by configuration_update -> agent
+		const withAddedTool: Context = {
+			messages: [
+				...afterTools("openai-responses").messages,
+				{ role: "system", content: "", toolsAdded: [tool], timestamp: 0 } as Context["messages"][number],
+			],
+		};
+		const afterAddedTools = await runCopilotPair(gpt6, withAddedTool);
+		expect(afterAddedTools.transcriptReads).toBe(0);
+		expect(afterAddedTools.main.body.input.at(-2)?.type).toBe("additional_tools");
+		expect(afterAddedTools.main.headers.get("x-initiator")).toBe("agent");
+		expect(afterAddedTools.side.headers.get("x-initiator")).toBe("agent");
+
+		// Plain user turn followed by configuration_update -> user
+		const afterUser = await runCopilotPair(gpt6, conversation(true));
+		expect(afterUser.transcriptReads).toBe(0);
+		expect(afterUser.main.headers.get("x-initiator")).toBe("user");
+		expect(afterUser.side.headers.get("x-initiator")).toBe("user");
+	});
+
+	test("Copilot Claude 5.x keeps X-Initiator accurate and reuses snapshots behind trailing effort markers", async () => {
+		const claude5 = model("anthropic-messages", {
+			id: "claude-sonnet-5.5",
+			provider: "github-copilot",
+			reasoning: true,
+			compat: {
+				forceAdaptiveThinking: true,
+				supportsMidConvoEffort: true,
+				supportsMidConvoSystemMessages: true,
+				supportsMidConvoToolChanges: true,
+			},
+		});
+
+		const afterTool = await runCopilotPair(claude5, afterTools("anthropic-messages"));
+		expect(afterTool.transcriptReads).toBe(0);
+		expect(afterTool.sideResult.trace?.path).toBe("snapshot");
+		expect(afterTool.main.body.messages.at(-1)).toEqual({
+			role: "system",
+			content: [],
+			output_config: { effort: "high" },
+		});
+		expect(afterTool.side.body.messages.at(-1)).toEqual({
+			role: "system",
+			content: [],
+			output_config: { effort: "high" },
+		});
+		expect(afterTool.side.body.messages.at(-2)).toEqual({ role: "user", content: wrapQuestion(QUESTION) });
+		expect(afterTool.main.headers.get("x-initiator")).toBe("agent");
+		expect(afterTool.side.headers.get("x-initiator")).toBe("agent");
+
+		const afterUser = await runCopilotPair(claude5, conversation(true));
+		expect(afterUser.transcriptReads).toBe(0);
+		expect(afterUser.sideResult.trace?.path).toBe("snapshot");
+		expect(afterUser.main.headers.get("x-initiator")).toBe("user");
+		expect(afterUser.side.headers.get("x-initiator")).toBe("user");
+	});
+
+	test("Copilot GPT-5.3 Codex, MAI-Code, and Kimi-K3 keep X-Initiator agent on mid-convo system updates", async () => {
+		const cases: { name: string; m: Model<any>; thinkingLevel: "off" | "high" }[] = [
+			{
+				name: "gpt-5.3-codex",
+				m: model("openai-responses", {
+					id: "gpt-5.3-codex",
+					provider: "github-copilot",
+					reasoning: true,
+					compat: { supportsMidConvoSystemMessages: true },
+				}),
+				thinkingLevel: "high",
+			},
+			{
+				name: "mai-code-2",
+				m: model("openai-responses", {
+					id: "mai-code-2",
+					provider: "github-copilot",
+					reasoning: false,
+					compat: { supportsMidConvoSystemMessages: true },
+				}),
+				thinkingLevel: "off",
+			},
+			{
+				name: "kimi-k3",
+				m: model("openai-completions", {
+					id: "kimi-k3",
+					provider: "github-copilot",
+					reasoning: true,
+					compat: { supportsMidConvoSystemMessages: true },
+				}),
+				thinkingLevel: "off",
+			},
+		];
+
+		for (const { m, thinkingLevel } of cases) {
+			const context: Context = {
+				messages: [
+					...afterTools(m.api).messages,
+					{
+						role: "system",
+						content: "",
+						sections: { preamble: "Updated section text." },
+						timestamp: 0,
+					} as Context["messages"][number],
+				],
+			};
+			const { main, side, sideResult, transcriptReads } = await runCopilotPair(m, context, thinkingLevel);
+			expect(transcriptReads).toBe(0);
+			expect(sideResult.trace?.path).toBe("snapshot");
+			expect(main.headers.get("x-initiator")).toBe("agent");
+			expect(side.headers.get("x-initiator")).toBe("agent");
+		}
+	});
+});
+
+describe("Anthropic supportsMidConvoEffort", () => {
+	const claude5 = model("anthropic-messages", {
+		id: "claude-sonnet-5-5",
+		provider: "anthropic",
+		baseUrl: "http://127.0.0.1:1",
+		reasoning: true,
+		compat: {
+			forceAdaptiveThinking: true,
+			supportsMidConvoEffort: true,
+			supportsMidConvoSystemMessages: true,
+			supportsMidConvoToolChanges: true,
+		},
+	});
+
+	async function runAnthropicPair(context: Context) {
+		resetSnapshot();
+		const captured: Wire[] = [];
+		let transcriptReads = 0;
+		const fetch = Object.assign(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				captured.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+				throw new Error("offline test: request captured");
+			},
+			{ preconnect() {} },
+		);
+		await streamSimple(claude5, context, {
+			apiKey: "offline-test-key",
+			maxRetries: 0,
+			sessionId,
+			reasoning: "high",
+			fetch,
+			onPayload: (payload) => {
+				recordSnapshot({ sessionId, provider: claude5.provider, modelId: claude5.id, api: claude5.api, payload });
+				return undefined;
+			},
+		}).result();
+		const sideResult = await runSideQuestion({
+			ctx: {
+				model: claude5,
+				thinkingLevel: "high",
+				modelRegistry: {
+					streamSimple: (target: Model<any>, c: Context, options?: SimpleStreamOptions) =>
+						streamSimple(target, c, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch }),
+				},
+				sessionManager: {
+					buildSessionProjection: () => {
+						transcriptReads++;
+						return { messages: structuredClone(context.messages) };
+					},
+				},
+			} as unknown as ExtensionCommandContext,
+			pi: { getThinkingLevel: () => "high", getSettings: () => ({}) } as unknown as ExtensionAPI,
+			sessionId,
+			question: QUESTION,
+			history: [],
+			signal: new AbortController().signal,
+			onText() {},
+		});
+		expect(captured).toHaveLength(2);
+		return { main: captured[0]!, side: captured[1]!, sideResult, transcriptReads };
+	}
+
+	test("reuses snapshot on user tail and keeps cache_control on prefix with effort marker last", async () => {
+		const { main, side, sideResult, transcriptReads } = await runAnthropicPair(conversation(true));
+		expect(transcriptReads).toBe(0);
+		expect(sideResult.trace?.path).toBe("snapshot");
+		const prefixTail = main.body.messages.slice(0, -1);
+		expect(main.body.messages.at(-1)).toEqual({ role: "system", content: [], output_config: { effort: "high" } });
+		expect(side.body.messages.slice(0, prefixTail.length)).toEqual(prefixTail);
+		expect(side.body.messages.slice(prefixTail.length)).toEqual([
+			{ role: "user", content: wrapQuestion(QUESTION) },
+			{ role: "system", content: [], output_config: { effort: "high" } },
+		]);
+		expect(JSON.stringify(prefixTail.at(-1))).toContain("cache_control");
+		expect(JSON.stringify(side.body.messages.at(-2))).not.toContain("cache_control");
+	});
+
+	test("reuses snapshot on tool_result tail with effort marker moved to the end", async () => {
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const context: Context = {
+			messages: [
+				{ role: "system", content: "Answer questions about this project.", toolsAdded: [tool], timestamp: 0 },
+				{ role: "user", content: "Read the parser.", timestamp: 0 },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "parser.ts" } }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: claude5.id,
+					usage,
+					stopReason: "toolUse",
+					timestamp: 0,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call_1",
+					toolName: "read",
+					content: [{ type: "text", text: "export function parse() {}" }],
+					isError: false,
+					timestamp: 0,
+				},
+			] as Context["messages"],
+		};
+		const { main, side, sideResult, transcriptReads } = await runAnthropicPair(context);
+		expect(transcriptReads).toBe(0);
+		expect(sideResult.trace?.path).toBe("snapshot");
+		expect(side.body.messages.slice(0, main.body.messages.length - 1)).toEqual(main.body.messages.slice(0, -1));
+		expect(side.body.messages.slice(main.body.messages.length - 1)).toEqual([
+			{ role: "user", content: wrapQuestion(QUESTION) },
+			{ role: "system", content: [], output_config: { effort: "high" } },
+		]);
+	});
+
+	test("falls back to rebuild when a real mid-convo system update sits before the effort marker", async () => {
+		const context: Context = {
+			messages: [
+				...conversation(true).messages,
+				{
+					role: "system",
+					content: "",
+					sections: { preamble: "Updated prompt section." },
+					timestamp: 0,
+				} as Context["messages"][number],
+			],
+		};
+		const { main, side, sideResult, transcriptReads } = await runAnthropicPair(context);
+		expect(main.body.messages.at(-2)?.role).toBe("system");
+		expect(main.body.messages.at(-2)?.content).not.toEqual([]);
+		expect(main.body.messages.at(-1)).toEqual({ role: "system", content: [], output_config: { effort: "high" } });
+		expect(transcriptReads).toBe(1);
+		expect(sideResult.trace).toMatchObject({ path: "rebuild", reason: "ends-with-system" });
+		// Rebuilt request places the appended question ahead of the flushed update, with effort marker last.
+		expect(side.body.messages.at(-1)).toEqual({ role: "system", content: [], output_config: { effort: "high" } });
+		expect(side.body.messages.at(-2)?.role).toBe("system");
+		expect(JSON.stringify(side.body.messages.at(-3))).toContain(QUESTION);
+	});
+});
+
+describe("rebuild path images.blockImages", () => {
+	test("strips images on the rebuild path when settings.images.blockImages is enabled", async () => {
+		resetSnapshot();
+		const m = model("openai-completions");
+		const fetched: Wire[] = [];
+		const fetch = Object.assign(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				fetched.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+				throw new Error("offline test: request captured");
+			},
+			{ preconnect() {} },
+		);
+		const messages = [
+			{ role: "system", content: "Answer questions.", timestamp: 0 },
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "What is in this screenshot?" },
+					{ type: "image", data: "AAAA", mimeType: "image/png" },
+				],
+				timestamp: 0,
+			},
+		];
+		await runSideQuestion({
+			ctx: {
+				model: m,
+				thinkingLevel: "off",
+				modelRegistry: {
+					streamSimple: (target: Model<any>, c: Context, options?: SimpleStreamOptions) =>
+						streamSimple(target, c, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch }),
+				},
+				sessionManager: { buildSessionProjection: () => ({ messages }) },
+			} as unknown as ExtensionCommandContext,
+			pi: {
+				getThinkingLevel: () => "off",
+				getSettings: () => ({ images: { blockImages: true } }),
+			} as unknown as ExtensionAPI,
+			sessionId,
+			question: QUESTION,
+			history: [],
+			signal: new AbortController().signal,
+			onText() {},
+		});
+		expect(fetched).toHaveLength(1);
+		expect(JSON.stringify(fetched[0]!.body)).toContain("Image reading is disabled.");
+		expect(JSON.stringify(fetched[0]!.body)).not.toContain("image_url");
+	});
 });
 
 /**
@@ -410,7 +787,7 @@ describe("Anthropic message threads", () => {
 	}
 
 	/** One session: a main loop that gets replies, and a side question beside it. */
-	function session(id: string) {
+	function session(id: string, targetModel: Model<any> = anthropic) {
 		const bodies: Record<string, any>[] = [];
 		const transcript = conversation(false).messages;
 		const fetch = Object.assign(
@@ -421,7 +798,7 @@ describe("Anthropic message threads", () => {
 			{ preconnect() {} },
 		);
 		const send = (context: Context, options?: SimpleStreamOptions) =>
-			streamSimple(anthropic, context, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch });
+			streamSimple(targetModel, context, { ...options, apiKey: "offline-test-key", maxRetries: 0, fetch });
 		return {
 			/** Send the transcript as the main loop would, record the reply, and return the body sent. */
 			async main(keepSnapshot: boolean) {
@@ -445,7 +822,7 @@ describe("Anthropic message threads", () => {
 			async side() {
 				const result = await runSideQuestion({
 					ctx: {
-						model: anthropic,
+						model: targetModel,
 						thinkingLevel: "off",
 						modelRegistry: {
 							streamSimple: (_target: Model<any>, context: Context, options?: SimpleStreamOptions) => send(context, options),
@@ -485,4 +862,23 @@ describe("Anthropic message threads", () => {
 			expect(second.messages).toHaveLength(1);
 		});
 	}
+
+	test("a custom provider targeting https://api.anthropic.com also leaves the session thread untouched", async () => {
+		const custom = model("anthropic-messages", {
+			provider: "custom-anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const s = session("btw-threads-custom-provider", custom);
+		const first = await s.main(true);
+		expect(first.thread).toEqual({ type: "create" });
+
+		const side = await s.side();
+		expect(side.result.trace?.path).toBe("snapshot");
+		expect(side.body.thread).toBeUndefined();
+
+		s.user("And the lexer?");
+		const second = await s.main(false);
+		expect(second.thread).toEqual({ type: "continue", previous_message_id: "msg_1" });
+		expect(second.messages).toHaveLength(1);
+	});
 });

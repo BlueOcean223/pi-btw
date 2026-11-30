@@ -39,12 +39,12 @@ interface CapturedRequest {
 	headers: Headers;
 }
 
-function harness() {
+function harness(targetModel: Model<"openai-responses"> = model) {
 	const requests: CapturedRequest[] = [];
 	let transcriptReads = 0;
 	let lastResult: SideResult | undefined;
-	const captureStream = (model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
-		streamSimple(model, context, {
+	const captureStream = (m: Model<any>, ctx: Context, options?: SimpleStreamOptions) =>
+		streamSimple(m, ctx, {
 			...options,
 			apiKey: "offline-test-key",
 			maxRetries: 0,
@@ -58,7 +58,7 @@ function harness() {
 			),
 		});
 	const ctx = {
-		model,
+		model: targetModel,
 		thinkingLevel: "high",
 		modelRegistry: { streamSimple: captureStream },
 		sessionManager: {
@@ -73,9 +73,15 @@ function harness() {
 		transcriptReads: () => transcriptReads,
 		result: () => lastResult!,
 		async main() {
-			await captureStream(model, context, { sessionId, reasoning: "high", maxTokens: 2048 }).result();
+			await captureStream(targetModel, context, { sessionId, reasoning: "high", maxTokens: 2048 }).result();
 			const request = requests.at(-1)!;
-			recordSnapshot({ sessionId, provider: model.provider, modelId: model.id, api: model.api, payload: request.body });
+			recordSnapshot({
+				sessionId,
+				provider: targetModel.provider,
+				modelId: targetModel.id,
+				api: targetModel.api,
+				payload: request.body,
+			});
 			return request;
 		},
 		async side(
@@ -135,6 +141,32 @@ describe("Responses snapshot bodies", () => {
 		expect(after.input).toHaveLength(original.input.length + 1);
 		expect(body).toEqual(original);
 	});
+
+	test("moves trailing configuration_update past appended side turns while keeping earlier ones in place", () => {
+		const earlierUpdate = { type: "configuration_update", reasoning: { effort: "medium" } };
+		const trailingUpdate = { type: "configuration_update", reasoning: { effort: "high" } };
+		const body: ResponsesBody = {
+			model: "gpt-6-astra",
+			input: [
+				{ role: "developer", content: "Original prompt" },
+				{ role: "user", content: [{ type: "input_text", text: "first" }] },
+				earlierUpdate,
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok", annotations: [] }] },
+				{ type: "function_call_output", call_id: "call_1", output: "file contents" },
+				trailingUpdate,
+			],
+		};
+		const original = structuredClone(body);
+		const after = appendResponsesSideTurns(body, [{ question: "q1", answer: "a1" }], "q2");
+		expect(after.input).toEqual([
+			...original.input.slice(0, -1),
+			{ role: "user", content: [{ type: "input_text", text: "q1" }] },
+			{ role: "assistant", content: "a1" },
+			{ role: "user", content: [{ type: "input_text", text: wrapQuestion("q2") }] },
+			trailingUpdate,
+		]);
+		expect(body).toEqual(original);
+	});
 });
 
 describe("Responses request cache reuse", () => {
@@ -187,6 +219,24 @@ describe("Responses request cache reuse", () => {
 		]);
 		expect(main.body).toEqual(original);
 		expect(h.transcriptReads()).toBe(0);
+	});
+
+	test("a supportsMidConvoEffort Responses snapshot keeps trailing configuration_update at the end", async () => {
+		const midEffortModel: Model<"openai-responses"> = {
+			...model,
+			compat: { supportsMidConvoEffort: true },
+		};
+		const h = harness(midEffortModel);
+		const main = await h.main();
+		expect(main.body.input.at(-1)).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+
+		const side = await h.side();
+		expect(h.transcriptReads()).toBe(0);
+		expect(side.body.input.slice(0, main.body.input.length - 1)).toEqual(main.body.input.slice(0, -1));
+		expect(side.body.input.slice(main.body.input.length - 1)).toEqual([
+			{ role: "user", content: [{ type: "input_text", text: wrapQuestion("What does that mean?") }] },
+			{ type: "configuration_update", reasoning: { effort: "high" } },
+		]);
 	});
 });
 

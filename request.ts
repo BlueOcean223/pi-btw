@@ -215,13 +215,31 @@ export function isResponsesBody(payload: unknown): payload is ResponsesBody {
 	return typeof body.model === "string" && Array.isArray(body.input);
 }
 
-/** Append Responses items without reserializing the captured prefix or its options. */
+/** Whether a Responses input item is a mid-conversation effort update. */
+function isResponsesConfigUpdate(item: unknown): boolean {
+	if (!item || typeof item !== "object") return false;
+	return (item as { type?: unknown }).type === "configuration_update";
+}
+
+/**
+ * Append Responses items without reserializing the captured prefix or its options.
+ *
+ * On `supportsMidConvoEffort` models, the Responses adapter places a trailing
+ * `configuration_update` item at the end of `input` directly before the reply
+ * to be generated — never before a `user` turn. Any trailing effort update is
+ * therefore lifted past the appended side turns and put back at the end so the
+ * cached prefix stays byte-identical and the wire order matches the adapter.
+ */
 export function appendResponsesSideTurns(
 	body: ResponsesBody,
 	turns: readonly ReplayTurn[],
 	question: string,
 ): ResponsesBody {
 	const input = [...body.input];
+	const trailingConfig: unknown[] = [];
+	while (input.length > 0 && isResponsesConfigUpdate(input[input.length - 1])) {
+		trailingConfig.push(input.pop()!);
+	}
 	const user = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
 	for (const turn of turns) {
 		input.push(user(turn.question));
@@ -230,6 +248,10 @@ export function appendResponsesSideTurns(
 		input.push({ role: "assistant", content: turn.answer });
 	}
 	input.push(user(wrapQuestion(question)));
+	if (trailingConfig.length > 0) {
+		trailingConfig.reverse();
+		input.push(...trailingConfig);
+	}
 	return { ...body, input };
 }
 
@@ -381,11 +403,24 @@ export function extendCapturedBody(
 	signal: AbortSignal,
 ): { body: unknown } | { miss: BodyMiss } {
 	switch (api) {
-		case "anthropic-messages":
+		case "anthropic-messages": {
+			if (!isMessagesBody(payload)) return { miss: "body-shape" };
+			if (endsWithSystemMessage(payload)) return { miss: "ends-with-system" };
+			const body = structuredClone(payload);
+			const trailingEffort: unknown[] = [];
+			while (body.messages.length > 0 && isAnthropicEffortMarker(body.messages[body.messages.length - 1])) {
+				trailingEffort.push(body.messages.pop()!);
+			}
+			const extended = appendSideTurns(body, turns, question);
+			if (trailingEffort.length > 0) {
+				trailingEffort.reverse();
+				extended.messages.push(...trailingEffort);
+			}
+			return { body: extended };
+		}
 		case "openai-completions":
 		case "mistral-conversations":
 			if (!isMessagesBody(payload)) return { miss: "body-shape" };
-			if (endsWithSystemMessage(payload)) return { miss: "ends-with-system" };
 			return { body: appendSideTurns(structuredClone(payload), turns, question) };
 		case "openai-responses":
 		case "azure-openai-responses":
@@ -408,26 +443,53 @@ export function extendCapturedBody(
 }
 
 /**
- * Whether a captured body ends on a mid-conversation system message.
+ * Whether a message is an Anthropic mid-conversation effort marker rather than
+ * a flushed prompt or tool update.
  *
- * Four of Pi's Claude models declare `supportsMidConvoSystemMessages`, and on
- * those the adapter holds a prompt-section update back until the next
- * assistant message — or, when none follows, flushes it at the very end. The
- * body then closes with a system message carrying the update, with the cache
- * breakpoint on it.
+ * On `supportsMidConvoEffort` models, `insertThinkingLevelMessages` appends
+ * `{ role: "system", content: [], output_config: { effort } }` at the very end
+ * of `params.messages`, after the `cache_control` breakpoint on the real tail.
+ */
+function isAnthropicEffortMarker(message: unknown): boolean {
+	if (!message || typeof message !== "object") return false;
+	const record = message as { role?: unknown; content?: unknown; output_config?: unknown };
+	return (
+		record.role === "system" &&
+		Array.isArray(record.content) &&
+		record.content.length === 0 &&
+		record.output_config !== null &&
+		typeof record.output_config === "object"
+	);
+}
+
+/**
+ * Whether a captured body ends on a flushed mid-conversation system update.
  *
- * Appending a user message there is a shape the adapter itself never emits: it
- * takes care to place a system message before an assistant turn or last, never
- * directly before a user turn. Rather than fabricate an assistant turn to make
- * room, such a body is left alone and the question goes through the rebuild
- * path, which lands the appended messages ahead of that flush and comes out
- * legal. The cost is one uncached side question, until the main loop's next
- * request replaces the snapshot.
+ * Claude models that declare `supportsMidConvoSystemMessages` hold a prompt or
+ * tool update back until the next assistant message — or, when none follows,
+ * flush it at the end of `messages` with the cache breakpoint on it. On
+ * `supportsMidConvoEffort` models an empty effort marker
+ * (`{ role: "system", content: [], output_config }`) may sit past that real
+ * tail; those markers are skipped so a normal conversation is still reused,
+ * while a real system update sitting right before an effort marker is still
+ * caught.
+ *
+ * Appending a user message after a real flushed system update is a shape the
+ * adapter itself never emits: it takes care to place a system message before an
+ * assistant turn or last, never directly before a user turn. Rather than
+ * fabricate an assistant turn to make room, such a body is left alone and the
+ * question goes through the rebuild path, which lands the appended messages
+ * ahead of that flush and comes out legal. The cost is one uncached side
+ * question, until the main loop's next request replaces the snapshot.
  */
 export function endsWithSystemMessage(body: MessagesBody): boolean {
-	const last = body.messages[body.messages.length - 1];
-	if (!last || typeof last !== "object") return false;
-	return (last as { role?: unknown }).role === "system";
+	for (let i = body.messages.length - 1; i >= 0; i--) {
+		const message = body.messages[i];
+		if (isAnthropicEffortMarker(message)) continue;
+		if (!message || typeof message !== "object") return false;
+		return (message as { role?: unknown }).role === "system";
+	}
+	return false;
 }
 
 /**
@@ -510,6 +572,34 @@ function replayMessages(turns: readonly ReplayTurn[], question: string, model: M
 	return messages;
 }
 
+const BLOCKED_IMAGE_TEXT = "Image reading is disabled.";
+
+/**
+ * Mirror pi's `images.blockImages` defense-in-depth filter from `sdk.ts`:
+ * replace `image` blocks on user and toolResult messages with the placeholder
+ * text and collapse consecutive placeholders into one.
+ */
+function stripBlockedImages(messages: readonly Message[]): Message[] {
+	return messages.map((msg) => {
+		if (msg.role !== "user" && msg.role !== "toolResult") return msg;
+		if (!Array.isArray(msg.content) || !msg.content.some((block) => block.type === "image")) return msg;
+		const filtered = msg.content
+			.map((block): TextContent | ImageContent =>
+				block.type === "image" ? { type: "text", text: BLOCKED_IMAGE_TEXT } : block,
+			)
+			.filter((block, index, array) => {
+				const prev = array[index - 1];
+				return !(
+					block.type === "text" &&
+					block.text === BLOCKED_IMAGE_TEXT &&
+					prev?.type === "text" &&
+					prev.text === BLOCKED_IMAGE_TEXT
+				);
+			});
+		return { ...msg, content: filtered };
+	});
+}
+
 /**
  * The session transcript as the main loop would send it now.
  *
@@ -524,11 +614,16 @@ function replayMessages(turns: readonly ReplayTurn[], question: string, model: M
  * The peer range is open, and a pi without the projection also has no context
  * edits, so there the entries are still converted directly.
  */
-export function sessionTranscript(sessionManager: ExtensionCommandContext["sessionManager"]): Message[] {
+export function sessionTranscript(
+	sessionManager: ExtensionCommandContext["sessionManager"],
+	options: { blockImages?: boolean } = {},
+): Message[] {
 	const messages =
 		sessionManager.buildSessionProjection?.().messages ??
 		sessionManager.buildContextEntries().flatMap(sessionEntryToContextMessages);
-	return trimTrailingIncompleteTurn(convertToLlm(messages));
+	const converted = convertToLlm(messages);
+	const filtered = options.blockImages ? stripBlockedImages(converted) : converted;
+	return trimTrailingIncompleteTurn(filtered);
 }
 
 /**
@@ -547,8 +642,9 @@ function rebuildContext(
 	turns: readonly ReplayTurn[],
 	question: string,
 	model: Model<any>,
+	blockImages = false,
 ): Context {
-	const transcript = sessionTranscript(ctx.sessionManager);
+	const transcript = sessionTranscript(ctx.sessionManager, { blockImages });
 	const messages = [...transcript, ...replayMessages(turns, question, model)];
 
 	if (transcript[0]?.role === "system") return { messages };
@@ -572,6 +668,9 @@ const IMAGE_PART_TYPES = new Set(["image", "image_url", "input_image"]);
 /** Wire shapes of a tool result: Anthropic block, Chat Completions message, Responses item. */
 const TOOL_RESULT_TYPES = new Set(["tool_result", "function_call_output", "custom_tool_call_output"]);
 
+/** Wire shapes of non-user mid-conversation updates in Responses. */
+const AGENT_UPDATE_TYPES = new Set(["additional_tools", "tool_search_output"]);
+
 export function bodyHasImages(value: unknown): boolean {
 	if (Array.isArray(value)) return value.some(bodyHasImages);
 	if (!value || typeof value !== "object") return false;
@@ -588,24 +687,59 @@ function isToolResultShape(value: unknown): boolean {
 	return "toolResult" in record;
 }
 
+function isToolResultItem(item: Record<string, unknown>): boolean {
+	if (isToolResultShape(item)) return true;
+	return Array.isArray(item.content) && item.content.some(isToolResultShape);
+}
+
 /**
- * Whether the captured request ends on a tool result.
- *
- * Copilot decides `X-Initiator` from the last message of the context it is
- * handed, before `onPayload` replaces the body. A main request that stopped on
- * a tool result is `agent`. The wire form of that ending is not always role
- * `user`: Anthropic puts `tool_result` blocks inside a user message, Chat
- * Completions uses role `tool`, Responses uses a `function_call_output` item.
+ * The last real conversation item of a captured wire body, skipping trailing
+ * effort/configuration markers (`configuration_update` in Responses and empty
+ * `{ role: "system", content: [], output_config }` markers in Anthropic).
  */
-export function bodyEndsOnToolResult(payload: unknown): boolean {
-	if (!payload || typeof payload !== "object") return false;
+function lastConversationItem(payload: unknown): Record<string, unknown> | undefined {
+	if (!payload || typeof payload !== "object") return undefined;
 	const body = payload as Record<string, unknown>;
 	const list = Array.isArray(body.input) ? body.input : Array.isArray(body.messages) ? body.messages : undefined;
-	const last = list?.[list.length - 1];
-	if (!last || typeof last !== "object") return false;
-	if (isToolResultShape(last)) return true;
-	const content = (last as { content?: unknown }).content;
-	return Array.isArray(content) && content.some(isToolResultShape);
+	if (!list) return undefined;
+	for (let i = list.length - 1; i >= 0; i--) {
+		const item = list[i];
+		if (isResponsesConfigUpdate(item) || isAnthropicEffortMarker(item)) continue;
+		return item && typeof item === "object" ? (item as Record<string, unknown>) : undefined;
+	}
+	return undefined;
+}
+
+/**
+ * Whether the captured request ends on a tool result (ignoring trailing
+ * effort/configuration markers).
+ *
+ * The wire form of a tool result is not always role `tool`: Anthropic puts
+ * `tool_result` blocks inside a user message, Chat Completions uses role
+ * `tool`, and Responses uses `function_call_output` / `custom_tool_call_output`.
+ */
+export function bodyEndsOnToolResult(payload: unknown): boolean {
+	const last = lastConversationItem(payload);
+	return last !== undefined && isToolResultItem(last);
+}
+
+/**
+ * Whether GitHub Copilot classifies the captured request as `X-Initiator: agent`.
+ *
+ * Copilot decides `X-Initiator` from the last message of the normalized context
+ * before `onPayload` replaces the body, returning `"agent"` whenever that
+ * message's role is not `"user"`. On the wire that covers tool results as well
+ * as mid-conversation `system` / `developer` / `additional_tools` /
+ * `tool_search_output` updates and assistant turns, any of which may be
+ * followed by trailing effort metadata (`configuration_update` on Responses or
+ * an empty effort marker on Anthropic).
+ */
+export function bodyIsAgentInitiated(payload: unknown): boolean {
+	const last = lastConversationItem(payload);
+	if (!last) return false;
+	if (isToolResultItem(last)) return true;
+	if (last.role === "system" || last.role === "developer" || last.role === "assistant") return true;
+	return typeof last.type === "string" && AGENT_UPDATE_TYPES.has(last.type);
 }
 
 export interface PlaceholderOptions {
@@ -647,12 +781,13 @@ export function placeholderContext(question: string, options: PlaceholderOptions
  * Headers for the side question: the main request's, under the credentials
  * resolved now.
  *
- * The main loop's request wrapper adds headers the adapter never sees as
- * options: OpenCode's session routing, attribution, and whatever
- * `before_provider_headers` handlers set. The side question cannot run that
- * wrapper, so it replays what the wrapper produced for the captured request.
- * A header the provider's auth supplies this time wins over the copy, compared
- * without regard to case, so a token refreshed since then is not sent stale.
+ * The side question calls `modelRegistry.streamSimple` directly rather than
+ * going through the main loop's request wrapper, so `before_provider_headers`
+ * handlers (and, on older pi versions, wrapper-added routing or attribution
+ * headers) do not run for it. Replaying what `before_provider_headers` saw on
+ * the captured request carries those headers across, while any header the
+ * provider's auth supplies this time wins over the copy, compared without
+ * regard to case, so a token refreshed since then is not sent stale.
  */
 export function replayHeaders(captured: ProviderHeaders, fresh: ProviderHeaders): ProviderHeaders {
 	const freshNames = new Set(Object.keys(fresh).map((name) => name.toLowerCase()));
@@ -729,19 +864,23 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 		if (snapshot) trace.snapshotAgeMs = Date.now() - snapshot.capturedAt;
 		if (lookup.captureError !== undefined) trace.captureError = lookup.captureError;
 
+		// What the main loop's request wrapper adds from settings. Only the
+		// rebuild path's body depends on `images.blockImages` and thinking
+		// budgets; on the snapshot path the captured body already reflects them.
+		const settings = pi.getSettings?.();
+
 		let context: Context;
 		if (snapshot && payload !== undefined) {
 			markOwnPayload(payload);
 			// Read the captured body, not `payload`: appending the question makes the
-			// last turn a user message, which would hide a tool result the main
-			// request ended on.
+			// last turn a user message, which would hide an agent-initiated tail.
 			const copilot = model.provider === "github-copilot";
 			context = placeholderContext(question, {
 				withImage: copilot && bodyHasImages(snapshot.payload),
-				agentInitiated: copilot && bodyEndsOnToolResult(snapshot.payload),
+				agentInitiated: copilot && bodyIsAgentInitiated(snapshot.payload),
 			});
 		} else {
-			context = rebuildContext(ctx, pi, turns, question, model);
+			context = rebuildContext(ctx, pi, turns, question, model, settings?.images?.blockImages === true);
 		}
 
 		// The adapter validates the thinking level while building the body it is
@@ -749,10 +888,6 @@ export async function runSideQuestion(options: SideRequestOptions): Promise<Side
 		// has to be a level this model accepts.
 		const level = ctx.thinkingLevel ?? pi.getThinkingLevel();
 
-		// What the main loop's request wrapper adds from settings. Only the
-		// rebuild path's body depends on the thinking budgets; on the snapshot
-		// path the captured body already has them.
-		const settings = pi.getSettings?.();
 		const transport = sideTransport(model, settings?.transport);
 		if (transport !== undefined) trace.transport = transport;
 		const capturedHeaders = snapshot?.headers;
